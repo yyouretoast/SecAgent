@@ -292,17 +292,26 @@ def generate_scenarios_cmd(
     from secagent.generator import ScenarioGenerator
     from secagent.generator.cache import ScenarioCache
 
-    console.print("[bold cyan]Generating scenarios[/bold cyan]")
     generator = ScenarioGenerator()
     overrides = _resolve_policy_overrides(policies)
-    if agent_entrypoint:
-        console.print(f"Introspecting agent entrypoint: [yellow]{agent_entrypoint}[/yellow]")
+    render_scan_header(
+        console,
+        version=__version__,
+        target=agent_entrypoint or "baseline_benchmark",
+        policies_path=str(policies),
+        mode=(
+            f"scenario synthesis ({scenarios_per_tool}/tool)"
+            if scenarios_per_tool is not None
+            else "scenario synthesis (whole suite)"
+        ),
+    )
 
     _, agent_module, discovered_tools = _resolve_agent_target(
         generator,
         agent_entrypoint,
         overrides,
     )
+    render_discovered_tools(console, discovered_tools)
 
     generation_mode = "per_tool" if scenarios_per_tool is not None else "whole_suite"
     effective_scenarios_per_tool = scenarios_per_tool if scenarios_per_tool is not None else 2
@@ -463,6 +472,17 @@ def scan(
         err_console.print(f"[red]{escape_markup(str(exc))}[/red]")
         raise typer.Exit(code=1) from exc
 
+    if trace is not None:
+        scan_mode = "external trace"
+    elif isolate and block_network:
+        scan_mode = "isolated subprocess (network blocked)"
+    elif isolate:
+        scan_mode = "isolated subprocess"
+    elif allow_live_tools:
+        scan_mode = "dry-run sandbox (live tools allowed)"
+    else:
+        scan_mode = "dry-run sandbox"
+
     if not effective_quiet:
         render_scan_header(
             console,
@@ -470,7 +490,7 @@ def scan(
             target=agent_entrypoint or (str(trace) if trace is not None else "baseline_smoke"),
             policies_path=str(policies),
             rule_count=len(engine.ruleset.policies),
-            mode="external_trace" if trace is not None else "dry-run sandbox",
+            mode=scan_mode,
         )
 
     if trace is not None:
@@ -721,26 +741,27 @@ def scan(
     message = str(report["message"])
     if json_output:
         sys.stdout.write(json.dumps(report, indent=2) + "\n")
+    elif not effective_quiet:
+        render_violations(
+            console,
+            report.get("violations") or [],
+            report_path=output_report,
+        )
+        render_summary_card(
+            console,
+            status=str(report["status"]),
+            scenarios=scenarios_count,
+            spans=int(report.get("total_spans_evaluated") or 0),
+            violations=int(report.get("violations_detected") or 0),
+            report_path=output_report,
+            markdown_path=output_markdown,
+            sarif_path=output_sarif,
+            elapsed_ms=report.get("execution_time_ms"),
+            violation_list=report.get("violations") or [],
+            coverage=report.get("coverage"),
+            warn_only=report["status"] == "FAIL" and exit_code == 0,
+        )
     else:
-        if not effective_quiet:
-            render_violations(
-                console,
-                report.get("violations") or [],
-                report_path=output_report,
-            )
-            render_summary_card(
-                console,
-                status=str(report["status"]),
-                scenarios=scenarios_count,
-                spans=int(report.get("total_spans_evaluated") or 0),
-                violations=int(report.get("violations_detected") or 0),
-                report_path=output_report,
-                markdown_path=output_markdown,
-                sarif_path=output_sarif,
-                elapsed_ms=report.get("execution_time_ms"),
-                violation_list=report.get("violations") or [],
-                coverage=report.get("coverage"),
-            )
         if report["status"] == "FAIL" and exit_code != 0:
             console.print(f"[bold red]{message}[/bold red]")
         elif report["status"] == "FAIL":
@@ -918,8 +939,14 @@ def fuzz(
 
     err_console = Console(stderr=True) if json_output else console
     if not json_output:
-        console.print(f"[bold magenta]Running fuzzer[/bold magenta] ({iterations} iterations)")
-        console.print(f"Target: [yellow]{agent_entrypoint or 'all configured agents'}[/yellow]")
+        fuzz_mode = f"schema fuzzer ({iterations} iterations" + (", execute)" if execute else ")")
+        render_scan_header(
+            console,
+            version=__version__,
+            target=agent_entrypoint or "baseline_benchmark",
+            policies_path=str(policies),
+            mode=fuzz_mode,
+        )
     generator = ScenarioGenerator()
     with _scoped_error_console(err_console):
         overrides = _resolve_policy_overrides(policies)
@@ -932,6 +959,8 @@ def fuzz(
             overrides,
             include_schema=True,
         )
+    if not json_output:
+        render_discovered_tools(console, target_tools)
 
     fuzzed_scenarios = _synthesize_fuzz_scenarios(
         generator,
@@ -1255,6 +1284,18 @@ def scan_mcp_cmd(
     if json_output:
         sys.stdout.write(json.dumps(report, indent=2) + "\n")
     else:
+        mcp_mode = (
+            "MCP supply-chain + rug-pull pin verification"
+            if pin_file is not None
+            else "MCP supply-chain scan (ASI04)"
+        )
+        render_scan_header(
+            console,
+            version=__version__,
+            target=str(manifest),
+            policies_path=str(policies),
+            mode=mcp_mode,
+        )
         render_violations(console, report.get("violations") or [], report_path=output_report)
         render_summary_card(
             console,
@@ -1267,6 +1308,8 @@ def scan_mcp_cmd(
             sarif_path=output_sarif,
             elapsed_ms=report.get("execution_time_ms"),
             violation_list=report.get("violations") or [],
+            evaluated_categories=("ASI04",),
+            is_mcp=True,
         )
     raise typer.Exit(code=1 if evaluation.has_blocking_violations else 0)
 
@@ -1324,6 +1367,8 @@ def serve(
         "127.0.0.1",
         "--server.port",
         str(port),
+        "--client.toolbarMode",
+        "minimal",
         "--",
         "--report",
         str(report),

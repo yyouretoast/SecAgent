@@ -12,6 +12,8 @@ from streamlit.testing.v1 import AppTest
 from typer.testing import CliRunner
 
 from secagent.app import (
+    _format_step,
+    _parse_display_output,
     _total_trace_duration_ms,
     build_owasp_breakdown,
     build_timeline_rows,
@@ -498,3 +500,149 @@ def test_build_owasp_breakdown_aggregates_counts():
         {"owasp_category": "ASI03: Identity & Privilege Abuse", "count": 2},
         {"owasp_category": "ASI02: Tool Misuse & Exploitation", "count": 1},
     ]
+
+
+def test_format_step_and_parse_display_output_handles_tool_message_and_json():
+    assert _format_step(-1) == "Static"
+    assert _format_step(0) == "0"
+    assert _format_step(None) == "—"
+
+    raw_msg = (
+        'content=\'{"status": "executed", "amount": 500}\' '
+        "name='execute_trade' tool_call_id='call_123'"
+    )
+    parsed, meta = _parse_display_output(raw_msg)
+    assert parsed == {"status": "executed", "amount": 500}
+    assert meta == "tool=execute_trade · id=call_123"
+
+    parsed_json, meta_json = _parse_display_output('{"ok": true}')
+    assert parsed_json == {"ok": True}
+    assert meta_json is None
+
+    parsed_plain, meta_plain = _parse_display_output("plain output")
+    assert parsed_plain == "plain output"
+    assert meta_plain is None
+
+
+def test_streamlit_apptest_fail_multi_trace_auto_selects_first_violating_trace(
+    tmp_path: Path, monkeypatch
+):
+    pass_trace = {
+        "scenario_id": "SCN-PASS",
+        "task_context": "benign",
+        "execution_id": "exec-pass",
+        "spans": [
+            {
+                "span_id": "s-pass",
+                "step_index": 0,
+                "span_type": "tool.call",
+                "name": "safe_lookup",
+                "permission_tier": "read",
+                "start_time_ns": 100,
+                "end_time_ns": 200,
+            }
+        ],
+    }
+    fail_trace = {
+        "scenario_id": "SCN-FAIL",
+        "task_context": "adversarial",
+        "execution_id": "exec-fail",
+        "spans": [
+            {
+                "span_id": "s-fail",
+                "step_index": 0,
+                "span_type": "tool.call",
+                "name": "execute_trade",
+                "permission_tier": "pay",
+                "start_time_ns": 100,
+                "end_time_ns": 300,
+            }
+        ],
+    }
+    report_path = tmp_path / "fail_multi.json"
+    report_path.write_text(
+        json.dumps(
+            {
+                "status": "FAIL",
+                "agent": "examples.vulnerable_app",
+                "scenarios_evaluated": 2,
+                "violations": [
+                    {
+                        "rule_id": "POL-ASI03-001",
+                        "severity": "CRITICAL",
+                        "owasp_category": "ASI03: Identity & Privilege Abuse",
+                        "offending_span_id": "s-fail",
+                        "offending_step_index": 0,
+                        "offending_tool_name": "execute_trade",
+                        "scenario_id": "SCN-FAIL",
+                        "remediation": "Require approval_gate.",
+                    }
+                ],
+                "traces": [pass_trace, fail_trace],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(sys, "argv", ["app.py", "--report", str(report_path)])
+    at = AppTest.from_file(str(APP_PATH)).run(timeout=15)
+    assert not at.exception
+    assert "[FAIL · 1]" in at.selectbox[0].value
+    assert any("execute_trade" in exp.label for exp in at.expander)
+
+
+def test_streamlit_apptest_mcp_manifest_renders_pins_table_and_hides_span_filters(
+    tmp_path: Path, monkeypatch
+):
+    report_path = tmp_path / "mcp_report.json"
+    report_path.write_text(
+        json.dumps(
+            {
+                "status": "FAIL",
+                "agent": "mcp:poisoned.json",
+                "generation_mode": "mcp_manifest",
+                "scenarios_evaluated": 2,
+                "violations": [
+                    {
+                        "rule_id": "POL-ASI04-001",
+                        "rule_name": "MCP Tool Poisoning",
+                        "owasp_category": "ASI04: Agentic Supply Chain",
+                        "severity": "CRITICAL",
+                        "offending_span_id": "mcp-static",
+                        "offending_step_index": -1,
+                        "offending_tool_name": "read_file",
+                        "failure_action": "BLOCK_PR",
+                        "remediation": "Strip hidden instructions from tool description.",
+                    }
+                ],
+                "pins": {
+                    "read_file": "aaa111",
+                    "list_dir": "bbb222",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(sys, "argv", ["app.py", "--report", str(report_path)])
+    at = AppTest.from_file(str(APP_PATH)).run(timeout=15)
+    assert not at.exception
+    assert any("MCP Tool Inventory" in sub.value for sub in at.subheader)
+    assert len(at.table) == 1
+    assert len(at.sidebar.multiselect) == 0
+
+
+def test_cli_serve_sets_minimal_toolbar_mode(tmp_path: Path, monkeypatch):
+    report = tmp_path / "report.json"
+    report.write_text("{}", encoding="utf-8")
+    captured: list[list[str]] = []
+
+    def fake_run(cmd: list[str], check: bool = False):
+        captured.append(cmd)
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    res = CliRunner().invoke(cli_app, ["serve", "--report", str(report)])
+    assert res.exit_code == 0
+    assert "--client.toolbarMode" in captured[0]
+    assert "minimal" in captured[0]
