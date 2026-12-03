@@ -18,7 +18,7 @@
 | **Week 2** | Integration Gate 1 (Harness + Telemetry) | ✅ Complete | Candidate runs emit redacted traces passing `Draft202012Validator` |
 | **Week 3** | Integration Gate 2 (Engine + Generator) | ✅ Complete | Synthesized attacks run through `PolicyEngine`, exiting `1` on violating fixtures |
 | **Week 4** | End-to-End Pipeline & Audit Dashboard | ✅ Complete | Composite [`action.yml`](../action.yml), sticky PR comments, SARIF 2.1.0 & Streamlit waterfall UI |
-| **Week 5** | Hardening, Extensions & Defense Readiness | ✅ Complete | OTLP ingestion, `scan-mcp`, AST DSL, `--isolate`, `SecAgentGuardrail`, `v0.1.0` & live PR `#62` |
+| **Week 5** | Hardening, Extensions & Defense Readiness | ✅ Complete | OTLP ingestion, `scan-mcp`, AST DSL, `--isolate`, `SecAgentGuardrail`, `v0.1.1` & live PR `#62` |
 
 ---
 

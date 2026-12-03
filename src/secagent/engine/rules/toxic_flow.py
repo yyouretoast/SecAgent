@@ -58,6 +58,7 @@ class ToxicFlowRule(BaseRule):
     def evaluate(self, trace: Mapping[str, Any]) -> list[PolicyViolation]:
         active_taint: dict[str, Any] | None = None
         cleared_ops: set[str] = set()
+        generic_credits = 0
         tainted_tokens: dict[str, dict[str, Any]] = {}
         violations: list[PolicyViolation] = []
 
@@ -68,9 +69,7 @@ class ToxicFlowRule(BaseRule):
             if _is_clearing_gate(span, self._required_gate):
                 gate_op = _gate_operation(span)
                 if gate_op is None:
-                    active_taint = None
-                    tainted_tokens.clear()
-                    cleared_ops.clear()
+                    generic_credits += 1
                 else:
                     cleared_ops.add(gate_op)
                 continue
@@ -84,6 +83,8 @@ class ToxicFlowRule(BaseRule):
             if tier in self._sink_tiers or name in self._sink_tools:
                 if name in cleared_ops:
                     cleared_ops.discard(name)
+                elif generic_credits > 0:
+                    generic_credits -= 1
                 elif active_taint is not None:
                     violations.append(
                         self.violation(
@@ -140,6 +141,7 @@ class ToxicFlowRule(BaseRule):
                                 "match": hit[1],
                             }
                             cleared_ops.clear()
+                            generic_credits = 0
                             break
                         if self._structural:
                             for raw_token in _ENTITY_TOKEN_RE.findall(text):
@@ -157,5 +159,6 @@ class ToxicFlowRule(BaseRule):
                                     added_structural = True
                     if added_structural:
                         cleared_ops.clear()
+                        generic_credits = 0
 
         return violations

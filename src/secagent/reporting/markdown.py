@@ -56,6 +56,24 @@ def format_markdown_report(
             "no policies were evaluated in this run.\n"
         )
 
+    if status == "ERROR" and not violations:
+        err_msg = escape_cell(
+            _field(
+                result,
+                "message",
+                "All executed scenarios crashed or timed out with 0 tool calls (ERROR).",
+            )
+            or "All executed scenarios crashed or timed out with 0 tool calls (ERROR)."
+        )
+        return (
+            f"{COMMENT_MARKER}\n"
+            "### SecAgent Security Gate: ERROR\n\n"
+            f"- **Target Agent**: `{effective_agent}`\n"
+            f"- **Scenarios Evaluated**: {effective_scenarios}\n"
+            "- **Violations Detected**: 0\n"
+            f"- **Status**: {err_msg}\n"
+        )
+
     def _coverage_lines(cov: Any) -> str:
         if not isinstance(cov, dict):
             return ""
@@ -103,9 +121,23 @@ def format_markdown_report(
         f"MEDIUM: {counts['MEDIUM']} · LOW: {counts['LOW']}"
     )
 
+    raw_blocking = _field(result, "blocking_violations", None)
+    if isinstance(raw_blocking, int) and not isinstance(raw_blocking, bool):
+        warn_only = status == "FAIL" and bool(sorted_violations) and raw_blocking == 0
+    else:
+        warn_only = (
+            status == "FAIL"
+            and bool(sorted_violations)
+            and all(
+                str(_field(v, "failure_action", "BLOCK_PR")).upper() == "WARN"
+                for v in sorted_violations
+            )
+        )
+    display_status = "WARN" if warn_only else status
+
     header = (
         f"{COMMENT_MARKER}\n"
-        f"### SecAgent Security Gate: {status}\n\n"
+        f"### SecAgent Security Gate: {display_status}\n\n"
         f"- **Target Agent**: `{effective_agent}`\n"
         f"- **Scenarios Evaluated**: {effective_scenarios}\n"
         f"- **Violations Detected**: {len(sorted_violations)}\n"

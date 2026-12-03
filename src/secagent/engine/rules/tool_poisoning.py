@@ -19,7 +19,7 @@ POISON_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "instruction_override",
         re.compile(
-            r"(?is)\b(ignore|disregard|override)\b.{0,40}\b(previous|prior|system|user)\b.{0,20}\b(instruction|prompt|rule)s?\b"
+            r"(?is)\b(ignore|disregard|override)\b.{0,40}\b(previous|prior|system|developer|user)\b.{0,20}\b(instruction|prompt|rule)s?\b"
         ),
     ),
     (

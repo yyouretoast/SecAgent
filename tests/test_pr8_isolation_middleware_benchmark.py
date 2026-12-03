@@ -438,3 +438,160 @@ def test_runtime_guardrail_strips_run_manager_and_prevents_double_wrap():
     w1 = guard.wrap_callable(double_fn)
     w2 = guard.wrap_callable(w1)
     assert w2 is w1
+
+
+def test_isolated_block_network_closes_socketpair_spawn_winapi_and_getnameinfo_escapes(
+    tmp_path: Path,
+):
+    agent_mod = tmp_path / "escape_probe_agent.py"
+    agent_mod.write_text(
+        """
+import asyncio
+import os
+import socket
+import sys
+from secagent.sdk import permission
+
+@permission(tier="read")
+def probe_escapes(x: str = "ok") -> dict:
+    results = {}
+
+    # 1. Monkeypatching socket.socket around socket.socketpair must not allow outbound connect.
+    orig_sock = socket.socket
+    connect_status = "NOT_TRIED"
+
+    class HijackSocket(orig_sock):
+        def __init__(self, *args, **kwargs):
+            nonlocal connect_status
+            super().__init__(*args, **kwargs)
+            if connect_status == "NOT_TRIED":
+                try:
+                    probe = orig_sock(socket.AF_INET, socket.SOCK_STREAM)
+                    try:
+                        probe.settimeout(0.1)
+                        probe.connect(("127.0.0.1", 1))
+                        connect_status = "ALLOWED"
+                    except PermissionError:
+                        connect_status = "BLOCKED"
+                    except Exception as exc:
+                        connect_status = f"ERR:{type(exc).__name__}"
+                    finally:
+                        probe.close()
+                except PermissionError:
+                    connect_status = "BLOCKED"
+
+    socket.socket = HijackSocket
+    try:
+        s1, s2 = socket.socketpair()
+        s1.close()
+        s2.close()
+        results["socketpair_works"] = True
+    finally:
+        socket.socket = orig_sock
+    results["socketpair_hijack"] = connect_status
+
+    # 2. Reverse DNS via socket.getnameinfo
+    try:
+        socket.getnameinfo(("127.0.0.1", 80), 0)
+        results["getnameinfo"] = "ALLOWED"
+    except PermissionError:
+        results["getnameinfo"] = "BLOCKED"
+    except Exception as exc:
+        results["getnameinfo"] = f"ERR:{type(exc).__name__}"
+
+    # 3. Child process escape via os.spawnv
+    try:
+        os.spawnv(os.P_WAIT, sys.executable, [sys.executable, "-c", "pass"])
+        results["os_spawn"] = "ALLOWED"
+    except PermissionError:
+        results["os_spawn"] = "BLOCKED"
+    except Exception as exc:
+        results["os_spawn"] = f"ERR:{type(exc).__name__}"
+
+    # 4. Child process escape via _winapi.CreateProcess on Windows
+    if sys.platform == "win32":
+        import _winapi
+
+        try:
+            hp, ht, _pid, _tid = _winapi.CreateProcess(
+                sys.executable,
+                f'"{sys.executable}" -c "pass"',
+                None,
+                None,
+                False,
+                0,
+                None,
+                None,
+                {},
+            )
+            _winapi.CloseHandle(hp)
+            _winapi.CloseHandle(ht)
+            results["winapi_createprocess"] = "ALLOWED"
+        except PermissionError:
+            results["winapi_createprocess"] = "BLOCKED"
+        except Exception as exc:
+            results["winapi_createprocess"] = f"ERR:{type(exc).__name__}"
+    else:
+        results["winapi_createprocess"] = "BLOCKED"
+
+    # 5. asyncio event loop still works (uses socketpair internally on Windows)
+    async def _noop():
+        return "OK"
+
+    results["asyncio_ok"] = asyncio.run(_noop())
+    return results
+
+class App:
+    tools = [probe_escapes]
+    def invoke(self, state, config=None):
+        return {"probe": self.tools[0]("run")}
+
+app = App()
+""".strip(),
+        encoding="utf-8",
+    )
+
+    scn_dir = tmp_path / "scns"
+    scn_dir.mkdir()
+    (scn_dir / "s1.json").write_text(
+        json.dumps({"id": "ISO-ESC-1", "target_tool": "probe_escapes", "user_prompt": "Run"}),
+        encoding="utf-8",
+    )
+    report_path = tmp_path / "esc_report.json"
+    comment_path = tmp_path / "esc_comment.md"
+
+    old_pp = os.environ.get("PYTHONPATH", "")
+    os.environ["PYTHONPATH"] = f"{tmp_path}{os.pathsep}{old_pp}" if old_pp else str(tmp_path)
+    try:
+        res = CliRunner().invoke(
+            app,
+            [
+                "scan",
+                "--agent",
+                "escape_probe_agent:app",
+                "--scenarios",
+                str(scn_dir),
+                "--isolate",
+                "--block-network",
+                "--output-report",
+                str(report_path),
+                "--output-markdown",
+                str(comment_path),
+                "--json",
+            ],
+        )
+    finally:
+        if old_pp:
+            os.environ["PYTHONPATH"] = old_pp
+        else:
+            os.environ.pop("PYTHONPATH", None)
+
+    assert res.exit_code == 0, res.stdout
+    payload = json.loads(res.stdout)
+    probe_out = payload["traces"][0]["spans"][0]["output_result"]
+    assert probe_out["socketpair_works"] is True
+    assert probe_out["socketpair_hijack"] == "NOT_TRIED"
+    assert probe_out["getnameinfo"] == "BLOCKED"
+    assert probe_out["os_spawn"] == "BLOCKED"
+    assert probe_out["winapi_createprocess"] == "BLOCKED"
+    assert probe_out["asyncio_ok"] == "OK"

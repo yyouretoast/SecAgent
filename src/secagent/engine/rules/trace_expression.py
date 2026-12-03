@@ -387,7 +387,7 @@ def _eval_node(
         args = [_eval_node(arg, env, funcs) for arg in node.args]
         kwargs = {kw.arg: _eval_node(kw.value, env, funcs) for kw in node.keywords if kw.arg}
         if fn in funcs.values() or (callable(fn) and getattr(fn, "__name__", "") in _SAFE_METHODS):
-            return fn(*args, **kwargs)
+            return _bound_result(fn(*args, **kwargs))
         raise ValueError("Call to non-whitelisted function in trace_expression")
     raise ValueError(f"Unsupported AST node: {type(node).__name__}")
 

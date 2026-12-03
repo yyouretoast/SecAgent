@@ -606,6 +606,12 @@ def render_dashboard(
         st.warning(
             f"Security Gate Verdict: **WARN** — {len(violations)} non-blocking warning(s) on `{agent_name}`"
         )
+    elif status == "ERROR" and not violations:
+        err_detail = str(
+            report.get("message")
+            or "All executed scenarios crashed or timed out with 0 tool calls."
+        )
+        st.error(f"Security Gate Verdict: **ERROR** — Target `{agent_name}` ({err_detail})")
     elif status == "FAIL" or violations:
         st.error(
             f"Security Gate Verdict: **FAIL** — {len(violations)} policy violation(s) detected on `{agent_name}`"

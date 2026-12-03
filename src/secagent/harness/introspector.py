@@ -193,8 +193,16 @@ def load_policy_overrides(policy_path: str | Path) -> dict[str, str]:
     path = Path(policy_path)
     if not path.exists():
         return {}
-    data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
-    overrides = data.get("tool_tier_overrides") or {}
+    data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    if data is None:
+        data = {}
+    if not isinstance(data, dict):
+        raise HarnessLoadError(f"Policy file {path} must be a YAML mapping")
+    overrides = data.get("tool_tier_overrides")
+    if overrides is None:
+        overrides = {}
+    if not isinstance(overrides, dict):
+        raise HarnessLoadError(f"tool_tier_overrides in {path} must be a mapping")
     invalid = {str(k): v for k, v in overrides.items() if v not in VALID_TIERS}
     if invalid:
         raise HarnessLoadError(

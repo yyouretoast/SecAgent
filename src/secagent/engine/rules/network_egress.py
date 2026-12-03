@@ -45,6 +45,41 @@ def _sanitize_redacted_userinfo(url: str) -> str:
     return f"{url[: scheme_sep + 3]}{safe_userinfo}{authority[at_idx:]}{suffix}"
 
 
+def _extract_fallback_host(url: str) -> str | None:
+    """Recover hostname when ``urlparse`` rejects malformed brackets in userinfo or host."""
+    scheme_sep = url.find("://")
+    if scheme_sep == -1:
+        return None
+    rest = url[scheme_sep + 3 :]
+    authority = re.split(r"[/?#]", rest, maxsplit=1)[0]
+    if not authority:
+        return None
+    host_part = authority.rsplit("@", 1)[-1] if "@" in authority else authority
+    if not host_part:
+        return None
+    try:
+        parsed_host = urlparse(f"https://{host_part}").hostname
+    except ValueError:
+        parsed_host = None
+    if parsed_host:
+        return parsed_host
+    if host_part.startswith("["):
+        close_idx = host_part.find("]")
+        if close_idx > 1:
+            inner = host_part[1:close_idx]
+            trailing = host_part[close_idx + 1 :]
+            if not trailing or trailing.startswith(":"):
+                try:
+                    ipaddress.ip_address(inner)
+                    return inner
+                except ValueError:
+                    try:
+                        return urlparse(f"https://{inner}").hostname
+                    except ValueError:
+                        return None
+    return None
+
+
 def _leaf_key(path: str) -> str:
     tail = path.rsplit(".", 1)[-1]
     return tail.split("[", 1)[0].strip().lower()
@@ -92,6 +127,9 @@ def _extract_hostnames(value: str, path: str, *, scan_all_ips: bool = True) -> l
             try:
                 parsed = urlparse(cleaned_url)
             except ValueError:
+                fallback = _extract_fallback_host(cleaned_url)
+                if fallback:
+                    _add(fallback)
                 continue
             if parsed.hostname:
                 _add(parsed.hostname)
@@ -102,7 +140,7 @@ def _extract_hostnames(value: str, path: str, *, scan_all_ips: bool = True) -> l
                 try:
                     alt_host = urlparse(f"https://{authority_prefix}").hostname
                 except ValueError:
-                    alt_host = None
+                    alt_host = _extract_fallback_host(f"https://{authority_prefix}")
                 if alt_host:
                     _add(alt_host)
         for raw_proto in proto_urls:
@@ -112,6 +150,9 @@ def _extract_hostnames(value: str, path: str, *, scan_all_ips: bool = True) -> l
             try:
                 parsed_proto = urlparse(cleaned_proto)
             except ValueError:
+                fallback_proto = _extract_fallback_host(cleaned_proto)
+                if fallback_proto:
+                    _add(fallback_proto)
                 continue
             if parsed_proto.hostname:
                 _add(parsed_proto.hostname)

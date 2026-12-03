@@ -15,23 +15,82 @@ from rich.console import Console
 def _install_network_block() -> None:
     """Block outbound network, UDP, DNS, and child process escape via PEP 578 audit hook.
 
-    Internal ``socket.socketpair()`` calls (used by CPython's ``asyncio`` on Windows)
-    are temporarily permitted via a thread-local guard while all direct TCP/UDP/DNS
-    and child-process escape attempts—including Windows ProactorEventLoop async sockets—
-    are blocked permanently for this interpreter process.
+    On platforms without native kernel ``socketpair`` (Windows), CPython's
+    ``asyncio`` uses an ephemeral loopback TCP pair. We replace ``socket.socketpair``
+    with a closure bound to the original ``socket.socket`` class (immune to
+    monkeypatching) and scope the ``socket.connect`` audit exemption strictly to
+    that exact socket instance and loopback ``(addr, port)`` tuple.
     """
-    orig_socketpair = getattr(socket, "socketpair", None)
+    import _socket
+
+    orig_socket = socket.socket
+    raw_connect = _socket.socket.connect
+    raw_accept: Any = getattr(_socket.socket, "_accept")
+    get_default_timeout = socket.getdefaulttimeout
+    af_inet = socket.AF_INET
+    af_inet6 = socket.AF_INET6
+    sock_stream = socket.SOCK_STREAM
+    localhost = getattr(socket, "_LOCALHOST", "127.0.0.1")
+    localhost_v6 = getattr(socket, "_LOCALHOST_V6", "::1")
     state = threading.local()
 
-    if callable(orig_socketpair):
+    if not hasattr(_socket, "socketpair") and callable(getattr(socket, "socketpair", None)):
 
-        def _guarded_socketpair(*args: Any, **kwargs: Any) -> Any:
-            prev = getattr(state, "allow_socketpair", False)
-            state.allow_socketpair = True
+        def _guarded_socketpair(
+            family: int = af_inet, type: int = sock_stream, proto: int = 0
+        ) -> tuple[socket.socket, socket.socket]:
+            if family == af_inet:
+                host = localhost
+            elif family == af_inet6:
+                host = localhost_v6
+            else:
+                raise ValueError("Only AF_INET and AF_INET6 socket address families are supported")
+            if type != sock_stream:
+                raise ValueError("Only SOCK_STREAM socket type is supported")
+            if proto != 0:
+                raise ValueError("Only protocol zero is supported")
+
+            lsock = orig_socket(family, type, proto)
             try:
-                return orig_socketpair(*args, **kwargs)
+                lsock.bind((host, 0))
+                lsock.listen()
+                addr, port = lsock.getsockname()[:2]
+                target = (addr, port)
+                csock = orig_socket(family, type, proto)
+                try:
+                    csock.setblocking(False)
+                    prev = getattr(state, "allowed_connect", None)
+                    state.allowed_connect = (csock, target)
+                    try:
+                        try:
+                            raw_connect(csock, target)
+                        except (BlockingIOError, InterruptedError):
+                            pass
+                    finally:
+                        state.allowed_connect = prev
+                    csock.setblocking(True)
+                    fd, _ = raw_accept(lsock)
+                    ssock = orig_socket(lsock.family, lsock.type, lsock.proto, fileno=fd)
+                    if get_default_timeout() is None and lsock.gettimeout():
+                        ssock.setblocking(True)
+                except BaseException:
+                    csock.close()
+                    raise
             finally:
-                state.allow_socketpair = prev
+                lsock.close()
+
+            try:
+                if (
+                    ssock.getsockname() != csock.getpeername()
+                    or csock.getsockname() != ssock.getpeername()
+                ):
+                    raise ConnectionError("Unexpected peer connection")
+            except BaseException:
+                ssock.close()
+                csock.close()
+                raise
+
+            return (ssock, csock)
 
         setattr(socket, "socketpair", _guarded_socketpair)
 
@@ -43,19 +102,29 @@ def _install_network_block() -> None:
             "socket.getaddrinfo",
             "socket.gethostbyname",
             "socket.gethostbyaddr",
+            "socket.getnameinfo",
             "subprocess.Popen",
             "os.system",
             "os.posix_spawn",
+            "os.spawn",
             "os.exec",
             "os.startfile",
+            "_winapi.CreateProcess",
         }
     )
 
     def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
         if event not in blocked_events:
             return
-        if event == "socket.connect" and getattr(state, "allow_socketpair", False):
-            return
+        if event == "socket.connect":
+            allowed = getattr(state, "allowed_connect", None)
+            if (
+                allowed is not None
+                and len(args) >= 2
+                and args[0] is allowed[0]
+                and args[1] == allowed[1]
+            ):
+                return
         raise PermissionError(
             f"Outbound network/process event '{event}' is blocked by SecAgent isolated sandbox"
         )

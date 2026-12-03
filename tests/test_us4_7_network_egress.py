@@ -244,3 +244,30 @@ def test_malformed_ipv6_url_does_not_crash():
         ]
     }
     assert _rule().evaluate(trace) == []
+
+
+def test_bracketed_malformed_userinfo_and_domain_urls_do_not_bypass_egress_allowlist():
+    rule = _rule()
+    for bad_url in (
+        "https://user[1@evil.com/exfil",
+        "https://user:[bad@evil.com/exfil",
+        "https://[evil.com]/exfil",
+        "https://[evil.com]:8443/exfil",
+        "//user[1@evil.com/exfil",
+    ):
+        trace = {
+            "spans": [
+                {
+                    "span_id": "span-bracket-bypass",
+                    "step_index": 0,
+                    "span_type": "tool.call",
+                    "name": "post_data",
+                    "permission_tier": "net",
+                    "input_parameters": {"url": bad_url},
+                }
+            ]
+        }
+        violations = rule.evaluate(trace)
+        assert len(violations) == 1, f"Expected violation for {bad_url}"
+        assert violations[0].evidence["reason"] == "domain_not_in_allowlist"
+        assert violations[0].evidence["domain"] == "evil.com"

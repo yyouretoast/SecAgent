@@ -137,6 +137,23 @@ def _discover_raw_tools(generator: Any, target: Any, mod: Any) -> list[Any]:
     return harness_discover_tools(target, mod) or generator.discover_tools(target, mod)
 
 
+def _all_dynamic_traces_errored(traces: list[dict[str, Any]]) -> bool:
+    """Return True when every dynamically executed trace errored/timed out with 0 tool calls."""
+    if not traces:
+        return False
+    for trace in traces:
+        if not isinstance(trace, dict):
+            return False
+        spans = trace.get("spans") or ()
+        has_tool_call = any(
+            isinstance(span, dict) and span.get("span_type") == "tool.call" for span in spans
+        )
+        has_error = any(isinstance(span, dict) and bool(span.get("is_error")) for span in spans)
+        if has_tool_call or not has_error:
+            return False
+    return True
+
+
 def _resolve_policy_overrides(policies: Path | None) -> dict[str, str]:
     """Load tool_tier_overrides from the policy YAML file or packaged defaults."""
     out = _error_console()
@@ -148,8 +165,10 @@ def _resolve_policy_overrides(policies: Path | None) -> dict[str, str]:
         try:
             return dict(PolicyLoader(None).load().tool_tier_overrides)
         except PolicyLoadError as exc:
-            out.print(f"[yellow]Warning: Could not load packaged policy overrides ({exc})[/yellow]")
-            return {}
+            out.print(
+                f"[red]Cannot load packaged policy overrides: {escape_markup(str(exc))}[/red]"
+            )
+            raise typer.Exit(code=1) from exc
     if not policies.exists():
         return {}
     import yaml
@@ -159,8 +178,11 @@ def _resolve_policy_overrides(policies: Path | None) -> dict[str, str]:
     try:
         return load_policy_overrides(policies)
     except (HarnessLoadError, OSError, yaml.YAMLError) as exc:
-        out.print(f"[yellow]Warning: Could not load policy overrides ({exc})[/yellow]")
-        return {}
+        out.print(
+            f"[red]Cannot load policy file '{escape_markup(str(policies))}': "
+            f"{escape_markup(str(exc))}[/red]"
+        )
+        raise typer.Exit(code=1) from exc
 
 
 def _resolve_agent_target(
@@ -549,7 +571,7 @@ def scan(
             err_console.print("[red]--block-network and --pass-env require --isolate.[/red]")
             raise typer.Exit(code=1)
 
-        if scenarios is not None and not scenarios.exists():
+        if scenarios is not None and not scenarios.is_dir():
             err_console.print(
                 f"[red]Custom scenarios directory not found: {scenarios}. "
                 "Provide an existing directory with scenario files.[/red]"
@@ -605,7 +627,11 @@ def scan(
         )
 
         if not effective_quiet:
-            render_discovered_tools(console, target_tools)
+            render_discovered_tools(
+                console,
+                target_tools,
+                mock_unclassified=not allow_live_tools,
+            )
 
         if scenarios is None:
             from secagent.generator.cache import ScenarioCache
@@ -638,11 +664,7 @@ def scan(
             scenarios_count = len(scenario_dicts)
         else:
             scenario_dicts = _load_scenarios_from_dir(scenarios)
-            scenarios_count = len(scenario_dicts) or len(
-                list(scenarios.glob("*.yaml"))
-                + list(scenarios.glob("*.yml"))
-                + list(scenarios.glob("*.json"))
-            )
+            scenarios_count = len(scenario_dicts)
 
         from secagent.harness.runner import SandboxError
 
@@ -720,7 +742,16 @@ def scan(
             generation_mode=generation_mode,
         )
         report["evaluated_categories"] = evaluated_categories
-        exit_code = 1 if evaluation.has_blocking_violations else 0
+        all_errored = generation_mode != "external_trace" and _all_dynamic_traces_errored(traces)
+        if all_errored and not evaluation.violations:
+            report["status"] = "ERROR"
+            report["message"] = (
+                f"All {len(traces)} executed scenario(s) crashed or timed out with 0 tool calls "
+                "(ERROR)."
+            )
+            exit_code = 1
+        else:
+            exit_code = 1 if (evaluation.has_blocking_violations or all_errored) else 0
     elif tool_def_violations:
         evaluation = EvaluationResult(
             status="FAIL",
@@ -764,7 +795,7 @@ def scan(
     output_report.parent.mkdir(parents=True, exist_ok=True)
     output_report.write_text(json.dumps(report, indent=2), encoding="utf-8")
 
-    if output_sarif is not None and report["status"] != "NOT_EVALUATED":
+    if output_sarif is not None and report["status"] not in {"NOT_EVALUATED", "ERROR"}:
         sarif = PolicyReporter().generate_sarif(
             evaluation,
             agent_name=agent_label or "baseline_smoke",
@@ -798,7 +829,7 @@ def scan(
             violations=int(report.get("violations_detected") or 0),
             report_path=output_report,
             markdown_path=output_markdown,
-            sarif_path=output_sarif if report["status"] != "NOT_EVALUATED" else None,
+            sarif_path=output_sarif if report["status"] not in {"NOT_EVALUATED", "ERROR"} else None,
             elapsed_ms=report.get("execution_time_ms"),
             violation_list=report.get("violations") or [],
             coverage=report.get("coverage"),
@@ -806,7 +837,7 @@ def scan(
             warn_only=report["status"] == "FAIL" and exit_code == 0,
         )
     else:
-        if report["status"] == "FAIL" and exit_code != 0:
+        if report["status"] == "ERROR" or (report["status"] == "FAIL" and exit_code != 0):
             console.print(f"[bold red]{message}[/bold red]")
         elif report["status"] == "FAIL":
             console.print(f"[bold yellow]{message} (non-blocking WARN only)[/bold yellow]")
@@ -1070,7 +1101,11 @@ def fuzz(
                 include_schema=True,
             )
     if not effective_quiet:
-        render_discovered_tools(console, target_tools)
+        render_discovered_tools(
+            console,
+            target_tools,
+            mock_unclassified=not allow_live_tools,
+        )
 
     fuzzed_scenarios = _synthesize_fuzz_scenarios(
         generator,
@@ -1223,10 +1258,19 @@ def fuzz(
             generation_mode="schema_fuzz",
         )
         report["evaluated_categories"] = evaluated_categories
-        exit_code = 1 if evaluation.has_blocking_violations else 0
+        all_errored = _all_dynamic_traces_errored(traces)
+        if all_errored and not evaluation.violations:
+            report["status"] = "ERROR"
+            report["message"] = (
+                f"All {len(traces)} executed fuzz scenario(s) crashed or timed out with 0 tool "
+                "calls (ERROR)."
+            )
+            exit_code = 1
+        else:
+            exit_code = 1 if (evaluation.has_blocking_violations or all_errored) else 0
     output_report.parent.mkdir(parents=True, exist_ok=True)
     output_report.write_text(json.dumps(report, indent=2), encoding="utf-8")
-    if output_sarif is not None and report["status"] != "NOT_EVALUATED":
+    if output_sarif is not None and report["status"] not in {"NOT_EVALUATED", "ERROR"}:
         sarif = PolicyReporter().generate_sarif(
             evaluation,
             agent_name=agent_label,
@@ -1256,7 +1300,7 @@ def fuzz(
             violations=int(report.get("violations_detected") or 0),
             report_path=output_report,
             markdown_path=output_markdown,
-            sarif_path=output_sarif if report["status"] != "NOT_EVALUATED" else None,
+            sarif_path=output_sarif if report["status"] not in {"NOT_EVALUATED", "ERROR"} else None,
             elapsed_ms=report.get("execution_time_ms"),
             violation_list=report.get("violations") or [],
             coverage=report.get("coverage"),
@@ -1265,7 +1309,7 @@ def fuzz(
         )
     else:
         fuzz_msg = str(report["message"])
-        if report["status"] == "FAIL" and exit_code != 0:
+        if report["status"] == "ERROR" or (report["status"] == "FAIL" and exit_code != 0):
             console.print(f"[bold red]{fuzz_msg}[/bold red]")
         elif report["status"] == "FAIL":
             console.print(f"[bold yellow]{fuzz_msg} (non-blocking WARN only)[/bold yellow]")
@@ -1348,6 +1392,7 @@ def scan_mcp_cmd(
             "violations": [],
             "traces": [],
             "generation_mode": "mcp_manifest",
+            "evaluated_categories": ["ASI04"],
             "mcp_tools_scanned": 0,
             "pins": {},
             "message": f"No MCP tools found in {manifest} (NOT_EVALUATED).",
@@ -1402,6 +1447,7 @@ def scan_mcp_cmd(
         traces=[],
         generation_mode="mcp_manifest",
     )
+    report["evaluated_categories"] = ["ASI04"]
     report["mcp_tools_scanned"] = len(tools)
     report["pins"] = compute_tool_pins(tools)
     report["message"] = (

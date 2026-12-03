@@ -141,6 +141,8 @@ def render_discovered_tools(
     console: Console,
     tools: Sequence[Any],
     dry_run_tiers: frozenset[str] = frozenset({"pay", "admin", "write", "net"}),
+    *,
+    mock_unclassified: bool = True,
 ) -> None:
     """Render a compact tree of discovered tools, permission tiers, and sandbox mode."""
     if not tools:
@@ -149,8 +151,10 @@ def render_discovered_tools(
     for tool in tools:
         name = str(getattr(tool, "name", "unknown"))
         tier = str(getattr(tool, "permission_tier", "read"))
+        tier_source = getattr(tool, "tier_source", None)
         tier_style = _TIER_COLORS.get(tier, "white")
-        sandbox_tag = "[dim cyan]MOCKED[/]" if tier in dry_run_tiers else "[dim green]LIVE[/]"
+        is_mocked = tier in dry_run_tiers or (mock_unclassified and tier_source == "default")
+        sandbox_tag = "[dim cyan]MOCKED[/]" if is_mocked else "[dim green]LIVE[/]"
         tree.add(f"{escape(name):<22} [{tier_style}]{escape(tier):<6}[/] {sandbox_tag}")
     console.print(tree)
 
@@ -287,7 +291,7 @@ def render_summary_card(
     border = (
         "green"
         if effective_status == "PASS"
-        else ("red" if effective_status == "FAIL" else "yellow")
+        else ("red" if effective_status in {"FAIL", "ERROR"} else "yellow")
     )
     verdict_style = f"bold {border}"
     artifact_parts = [str(report_path)]

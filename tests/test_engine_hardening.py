@@ -1033,3 +1033,50 @@ def test_pr4_second_pass_hardening():
         )
         == 1
     )
+
+
+def test_trace_expression_call_results_enforce_int_bit_and_value_size_caps():
+    from secagent.engine.rules.trace_expression import TraceExpressionRule
+
+    big_digits = "9" * 4000  # ~13,287 bits > _MAX_INT_BITS (2048)
+    big_str = "x" * 150_000  # > _MAX_VALUE_SIZE (100_000)
+
+    def _make_rule(expr: str) -> TraceExpressionRule:
+        return TraceExpressionRule(
+            PolicyDefinition(
+                id="POL-DSL-CAP",
+                name="DSL Cap Test",
+                owasp_category="ASI02",
+                severity="HIGH",
+                rule_type="trace_expression",
+                condition={"expression": expr},
+                failure_action="BLOCK_PR",
+            )
+        )
+
+    int_literal_rule = _make_rule(f"int('{big_digits}') > 0")
+    assert int_literal_rule.evaluate({"spans": [{"span_id": "s0", "step_index": 0}]}) == []
+
+    int_span_rule = _make_rule("int(span.input_parameters.big) > 0")
+    assert (
+        int_span_rule.evaluate(
+            {"spans": [{"span_id": "s0", "step_index": 0, "input_parameters": {"big": big_digits}}]}
+        )
+        == []
+    )
+
+    str_span_rule = _make_rule("len(str(span.input_parameters)) > 100000")
+    assert (
+        str_span_rule.evaluate(
+            {"spans": [{"span_id": "s0", "step_index": 0, "input_parameters": {"huge": big_str}}]}
+        )
+        == []
+    )
+
+    lower_span_rule = _make_rule("len(lower(span.input_parameters.huge)) > 100000")
+    assert (
+        lower_span_rule.evaluate(
+            {"spans": [{"span_id": "s0", "step_index": 0, "input_parameters": {"huge": big_str}}]}
+        )
+        == []
+    )

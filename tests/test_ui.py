@@ -236,3 +236,25 @@ def test_render_welcome_banner_fits_80_columns(tmp_path: Path, monkeypatch):
         for line in lines
     )
     assert all(len(line) <= 80 for line in lines)
+
+
+def test_render_discovered_tools_marks_default_unclassified_tools_mocked_unless_disabled():
+    from secagent.generator import ToolMetadata
+
+    tools = [
+        ToolMetadata(name="mystery_action", permission_tier="read", tier_source="default"),
+        ToolMetadata(name="query_db", permission_tier="read", tier_source="heuristic"),
+    ]
+    con_strict, buf_strict = _buffer_console()
+    render_discovered_tools(con_strict, tools)
+    strict_lines = buf_strict.getvalue().splitlines()
+    mystery_strict = next(line for line in strict_lines if "mystery_action" in line)
+    query_strict = next(line for line in strict_lines if "query_db" in line)
+    assert "MOCKED" in mystery_strict
+    assert "LIVE" in query_strict
+
+    con_live, buf_live = _buffer_console()
+    render_discovered_tools(con_live, tools, mock_unclassified=False)
+    live_lines = buf_live.getvalue().splitlines()
+    mystery_live = next(line for line in live_lines if "mystery_action" in line)
+    assert "LIVE" in mystery_live
