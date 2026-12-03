@@ -17,15 +17,31 @@ _STATUS_COLORS = {
 }
 
 _SEVERITY_ORDER = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3}
+_OWASP_TRACKS = ("ASI01", "ASI02", "ASI03", "ASI04", "ASI05", "ASI06", "ASI08", "ASI10")
 _SEQUENTIAL_SCENARIO_RE = re.compile(r"^(GEN-[A-Z0-9-]+|FUZZ)-\d+$")
+_TOOL_MESSAGE_RE = re.compile(
+    r"^content=(['\"])(.*?)\1(?:\s+name=(['\"])(.*?)\3)?(?:\s+tool_call_id=(['\"])(.*?)\5)?",
+    re.DOTALL,
+)
+
+
+def _supports_kwarg(fn: Any, kwarg: str) -> bool:
+    try:
+        return kwarg in inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
 
 
 def _stretch_kwargs(fn: Any) -> dict[str, Any]:
     """Use ``width='stretch'`` on modern Streamlit while keeping 1.35+ compatibility."""
-    params = inspect.signature(fn).parameters
-    if "width" in params:
+    if _supports_kwarg(fn, "width"):
         return {"width": "stretch"}
     return {"use_container_width": True}
+
+
+def _opt_kwargs(fn: Any, **kwargs: Any) -> dict[str, Any]:
+    """Keep only keyword arguments supported by ``fn`` (preserves Streamlit 1.35+ compatibility)."""
+    return {k: v for k, v in kwargs.items() if _supports_kwarg(fn, k)}
 
 
 def _safe_int(value: Any, default: int = 0) -> int:
@@ -36,6 +52,50 @@ def _safe_int(value: Any, default: int = 0) -> int:
         return int(value)
     except (TypeError, ValueError):
         return default
+
+
+def _format_step(value: Any) -> str:
+    """Format span step indices cleanly, replacing negative static sentinels with 'Static'."""
+    if isinstance(value, int) and not isinstance(value, bool):
+        return "Static" if value < 0 else str(value)
+    if value is None or value == "":
+        return "—"
+    try:
+        parsed = int(value)
+        return "Static" if parsed < 0 else str(parsed)
+    except (TypeError, ValueError):
+        return str(value)
+
+
+def _parse_display_output(value: Any) -> tuple[Any, str | None]:
+    """Parse structured JSON or LangChain ToolMessage repr strings for clean rendering."""
+    if isinstance(value, (dict, list)):
+        return value, None
+    if not isinstance(value, str):
+        return value, None
+
+    stripped = value.strip()
+    if stripped.startswith(("{", "[")):
+        try:
+            return json.loads(stripped), None
+        except ValueError:
+            pass
+
+    match = _TOOL_MESSAGE_RE.match(stripped)
+    if match:
+        raw_content = match.group(2)
+        tool_name = match.group(4)
+        call_id = match.group(6)
+        meta_parts = [
+            p for p in (tool_name and f"tool={tool_name}", call_id and f"id={call_id}") if p
+        ]
+        meta_note = " · ".join(meta_parts) if meta_parts else None
+        try:
+            return json.loads(raw_content), meta_note
+        except ValueError:
+            return raw_content, meta_note
+
+    return value, None
 
 
 def parse_app_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -116,14 +176,26 @@ def diff_violations(
     }
 
 
-def load_json_document(path: Path) -> dict[str, Any]:
-    """Load a JSON object from ``path`` and validate that its root is a mapping."""
-    if not path.is_file():
-        raise FileNotFoundError(f"JSON file not found: {path}")
+def _read_json_file(path_str: str, _mtime_ns: int) -> dict[str, Any]:
+    path = Path(path_str)
     data = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(data, dict):
         raise ValueError(f"Expected JSON object in {path}, got {type(data).__name__}")
     return data
+
+
+def load_json_document(path: Path) -> dict[str, Any]:
+    """Load a JSON object from ``path`` and validate that its root is a mapping."""
+    if not path.is_file():
+        raise FileNotFoundError(f"JSON file not found: {path}")
+    mtime_ns = path.stat().st_mtime_ns
+    try:
+        import streamlit as st
+
+        cached_reader = st.cache_data(max_entries=16, show_spinner=False)(_read_json_file)
+        return dict(cached_reader(str(path.resolve()), mtime_ns))
+    except Exception:
+        return _read_json_file(str(path), mtime_ns)
 
 
 def extract_traces(
@@ -329,8 +401,8 @@ def build_waterfall_chart_spec(rows: list[dict[str, Any]]) -> dict[str, Any]:
                 "field": "label",
                 "type": "nominal",
                 "sort": {"field": "step_index", "order": "ascending"},
-                "title": "Execution Span",
-                "axis": {"labelLimit": 240, "labelFont": "monospace"},
+                "title": None,
+                "axis": {"labelLimit": 260, "labelFont": "monospace", "labelPadding": 8},
             },
             "x": {
                 "field": "offset_ms",
@@ -341,7 +413,7 @@ def build_waterfall_chart_spec(rows: list[dict[str, Any]]) -> dict[str, Any]:
             "color": {
                 "field": "category",
                 "type": "nominal",
-                "title": "Span Status",
+                "title": None,
                 "legend": {"orient": "top"},
                 "scale": {
                     "domain": list(_STATUS_COLORS.keys()),
@@ -360,7 +432,7 @@ def build_waterfall_chart_spec(rows: list[dict[str, Any]]) -> dict[str, Any]:
                 {"field": "rule_ids", "type": "nominal", "title": "Violated Rules"},
             ],
         },
-        "height": max(180, len(chart_rows) * 40),
+        "height": max(190, len(chart_rows) * 48 + 96),
     }
 
 
@@ -378,6 +450,24 @@ def build_owasp_breakdown(violations: list[dict[str, Any]]) -> list[dict[str, An
     ]
 
 
+def _trace_violation_count(trace: dict[str, Any], violations: list[dict[str, Any]]) -> int:
+    sid = trace.get("scenario_id")
+    span_ids = {
+        str(s.get("span_id"))
+        for s in (trace.get("spans") or ())
+        if isinstance(s, dict) and s.get("span_id")
+    }
+    count = 0
+    for v in violations:
+        v_sid = v.get("scenario_id")
+        if v_sid and sid:
+            if v_sid == sid:
+                count += 1
+        elif v.get("offending_span_id") in span_ids:
+            count += 1
+    return count
+
+
 def _total_trace_duration_ms(rows: list[dict[str, Any]]) -> float | None:
     """Compute total trace wall-clock duration in milliseconds from normalized rows."""
     if not rows:
@@ -385,6 +475,61 @@ def _total_trace_duration_ms(rows: list[dict[str, Any]]) -> float | None:
     min_start = min(row["start_time_ns"] for row in rows)
     max_end = max(row["end_time_ns"] for row in rows)
     return max(0, max_end - min_start) / 1_000_000.0
+
+
+def _render_owasp_badge_strip(
+    violations: list[dict[str, Any]],
+    *,
+    is_mcp: bool = False,
+) -> None:
+    import streamlit as st
+
+    counts: dict[str, int] = {}
+    for v in violations:
+        cat = str(v.get("owasp_category") or "")
+        code = cat.split(":", 1)[0].split("-", 1)[0].strip().upper()
+        if code:
+            counts[code] = counts.get(code, 0) + 1
+
+    badges: list[str] = []
+    for code in _OWASP_TRACKS:
+        n = counts.get(code, 0)
+        if n:
+            badges.append(f":red-badge[{code} ✗ ({n})]")
+        elif is_mcp and code != "ASI04":
+            badges.append(f":gray-badge[{code} –]")
+        else:
+            badges.append(f":green-badge[{code} ✓]")
+    st.markdown("**OWASP Agentic Scorecard:** " + " ".join(badges))
+
+
+def _violation_column_config(st: Any) -> dict[str, Any]:
+    return {
+        "Rule ID": st.column_config.TextColumn("Rule ID", width=118),
+        "Severity": st.column_config.TextColumn("Severity", width=80),
+        "Count": st.column_config.NumberColumn("Count", width=64),
+        "OWASP": st.column_config.TextColumn("OWASP", width=68),
+        "OWASP Category": st.column_config.TextColumn("OWASP Category", width=220),
+        "Tool": st.column_config.TextColumn("Tool", width=124),
+        "Scenario": st.column_config.TextColumn("Scenario", width=116),
+        "Step": st.column_config.TextColumn("Step", width=56),
+        "Action": st.column_config.TextColumn("Action", width=86),
+        "Remediation": st.column_config.TextColumn("Remediation", width=310),
+    }
+
+
+def _short_owasp_code(value: Any) -> str:
+    text = str(value or "").strip()
+    if ":" in text:
+        return text.split(":", 1)[0].strip()
+    return text
+
+
+def _short_pin(value: Any) -> str:
+    text = str(value or "").strip()
+    if len(text) > 36:
+        return f"{text[:20]}…{text[-12:]}"
+    return text
 
 
 def render_dashboard(
@@ -402,6 +547,7 @@ def render_dashboard(
     raw_status = report.get("status")
     is_raw_trace = raw_status is None and isinstance(report.get("spans"), list)
     status = "TRACE_ONLY" if is_raw_trace else str(raw_status or "UNKNOWN")
+    is_mcp = report.get("generation_mode") == "mcp_manifest"
     metadata = report.get("metadata")
     framework = metadata.get("framework") if isinstance(metadata, dict) else None
     agent_name = str(report.get("agent") or framework or report.get("scenario_id") or "unknown")
@@ -413,8 +559,22 @@ def render_dashboard(
         ),
     )
     scenarios_count = _safe_int(report.get("scenarios_evaluated"), len(traces)) or len(traces)
+    coverage = report.get("coverage") if isinstance(report.get("coverage"), dict) else None
 
-    st.title("SecAgent Security Audit Dashboard")
+    header_col_kwargs = _opt_kwargs(st.columns, vertical_alignment="center")
+    title_col, dl_col = st.columns([5, 1.5], **header_col_kwargs)
+    with title_col:
+        st.title("SecAgent Security Audit Dashboard")
+    with dl_col:
+        dl_icon = _opt_kwargs(st.download_button, icon=":material/download:")
+        st.download_button(
+            "Download JSON",
+            data=json.dumps(report, indent=2),
+            file_name="report.json",
+            mime="application/json",
+            **dl_icon,
+            **_stretch_kwargs(st.download_button),
+        )
 
     if status == "PASS" and not violations:
         st.success(f"Security Gate Verdict: **PASS** — Target `{agent_name}`")
@@ -431,62 +591,61 @@ def render_dashboard(
     else:
         st.info(f"Security Gate Verdict: **{status}** — Target `{agent_name}`")
 
-    selected_trace = traces[0] if traces else None
-    all_rows: list[dict[str, Any]] = []
-    if selected_trace is not None and len(traces) > 1:
-        labels = [
-            f"#{idx + 1}: {t.get('scenario_id', f'trace-{idx}')} ({t.get('task_context', 'unknown')})"
-            for idx, t in enumerate(traces)
-        ]
-        selected_label = st.selectbox("Select Scenario Trace", labels)
-        selected_trace = traces[labels.index(selected_label) if selected_label in labels else 0]
-
-    if selected_trace is not None:
-        trace_scenario_id = selected_trace.get("scenario_id")
-        trace_violations = [
-            v
-            for v in violations
-            if not (
-                "scenario_id" in v
-                and trace_scenario_id
-                and v.get("scenario_id") != trace_scenario_id
-            )
-        ]
-        spans_raw = selected_trace.get("spans")
-        spans_list = spans_raw if isinstance(spans_raw, list) else []
-        all_rows = build_timeline_rows(spans_list, trace_violations)
-
-    trace_ms = _total_trace_duration_ms(all_rows)
     exec_ms = report.get("execution_time_ms")
     critical_count = sum(1 for v in violations if v.get("severity") == "CRITICAL")
+    raw_pins = report.get("pins")
+    pins_map: dict[str, Any] = raw_pins if isinstance(raw_pins, dict) else {}
+    report_sig = f"{agent_name}:{status}:{len(violations)}:{scenarios_count}:{int(is_mcp)}"
+    metric_border: dict[str, Any] = _opt_kwargs(st.metric, border=True, height="stretch")
 
-    col1, col2, col3, col4, col5 = st.columns(5)
-    col1.metric("Verdict", status)
-    col2.metric("Scenarios", scenarios_count)
-    col3.metric(
+    k1, k2, k3, k4, k5 = st.columns(5)
+    k1.metric("Verdict", status, **metric_border)
+    k2.metric("MCP Tools" if is_mcp else "Scenarios", scenarios_count, **metric_border)
+    k3.metric(
         "Violations",
         len(violations),
         delta=f"{critical_count} critical" if critical_count else None,
         delta_color="inverse" if critical_count else "off",
+        **metric_border,
     )
-    col4.metric("Trace Duration", f"{trace_ms:.2f} ms" if trace_ms is not None else "N/A")
-    col5.metric(
+    if coverage and coverage.get("total_traces"):
+        rate_pct = int(round(float(coverage.get("tool_invocation_rate", 0.0)) * 100))
+        util_rate = coverage.get("utility_pass_rate")
+        util_delta = (
+            f"{int(round(float(util_rate) * 100))}% utility" if util_rate is not None else None
+        )
+        k4.metric("Tool Coverage", f"{rate_pct}%", delta=util_delta, **metric_border)
+    elif is_mcp:
+        k4.metric("Pinned Tools", len(pins_map), **metric_border)
+    else:
+        first_rows = (
+            build_timeline_rows(traces[0].get("spans") or [], violations)
+            if traces and isinstance(traces[0].get("spans"), list)
+            else []
+        )
+        trace_ms = _total_trace_duration_ms(first_rows)
+        k4.metric(
+            "Trace Duration",
+            f"{trace_ms:.2f} ms" if trace_ms is not None else "N/A",
+            **metric_border,
+        )
+    k5.metric(
         "Eval Time",
         f"{exec_ms:.1f} ms"
         if isinstance(exec_ms, (int, float)) and not isinstance(exec_ms, bool)
         else "N/A",
+        **metric_border,
     )
 
-    st.download_button(
-        "Download Report JSON",
-        data=json.dumps(report, indent=2),
-        file_name="report.json",
-        mime="application/json",
-    )
+    if status not in ("NOT_EVALUATED", "TRACE_ONLY"):
+        _render_owasp_badge_strip(violations, is_mcp=is_mcp)
 
+    first_tab_label = (
+        "MCP Tools & Pins" if (is_mcp and not traces) else "Trace Waterfall & Inspector"
+    )
     tab_trace, tab_violations, tab_diff = st.tabs(
         [
-            "Trace Waterfall & Inspector",
+            first_tab_label,
             f"Violations & OWASP ({len(violations)})",
             "Baseline Diff",
         ]
@@ -497,9 +656,23 @@ def render_dashboard(
             diff = diff_violations(baseline_report, report)
             st.subheader("Regression Diff vs. Baseline")
             d1, d2, d3 = st.columns(3)
-            d1.metric("New Regressions", len(diff["new"]))
-            d2.metric("Resolved", len(diff["resolved"]))
-            d3.metric("Unchanged", len(diff["unchanged"]))
+            d1.metric(
+                "New Regressions",
+                len(diff["new"]),
+                delta=f"+{len(diff['new'])}" if diff["new"] else None,
+                delta_color="inverse" if diff["new"] else "off",
+                **metric_border,
+            )
+            d2.metric(
+                "Resolved",
+                len(diff["resolved"]),
+                delta=f"-{len(diff['resolved'])}" if diff["resolved"] else None,
+                delta_color="normal" if diff["resolved"] else "off",
+                **metric_border,
+            )
+            d3.metric("Unchanged", len(diff["unchanged"]), **metric_border)
+
+            col_cfg = _violation_column_config(st)
             if diff["new"]:
                 with st.expander(f"New Regressions ({len(diff['new'])})", expanded=True):
                     st.dataframe(
@@ -514,6 +687,12 @@ def render_dashboard(
                             for v in diff["new"]
                         ],
                         hide_index=True,
+                        column_config=col_cfg,
+                        **_opt_kwargs(
+                            st.dataframe,
+                            alt="New security regressions compared to baseline",
+                            key=f"diff_new_{report_sig}_{len(diff['new'])}",
+                        ),
                         **_stretch_kwargs(st.dataframe),
                     )
             if diff["resolved"]:
@@ -529,6 +708,30 @@ def render_dashboard(
                             for v in diff["resolved"]
                         ],
                         hide_index=True,
+                        column_config=col_cfg,
+                        **_opt_kwargs(st.dataframe, alt="Resolved violations compared to baseline"),
+                        **_stretch_kwargs(st.dataframe),
+                    )
+            if diff["unchanged"]:
+                with st.expander(
+                    f"Unchanged Violations ({len(diff['unchanged'])})", expanded=False
+                ):
+                    st.dataframe(
+                        [
+                            {
+                                "Rule ID": v.get("rule_id", ""),
+                                "Severity": v.get("severity", ""),
+                                "Tool": v.get("offending_tool_name", ""),
+                                "Scenario": v.get("scenario_id", ""),
+                                "Remediation": v.get("remediation", ""),
+                            }
+                            for v in diff["unchanged"]
+                        ],
+                        hide_index=True,
+                        column_config=col_cfg,
+                        **_opt_kwargs(
+                            st.dataframe, alt="Unchanged violations compared to baseline"
+                        ),
                         **_stretch_kwargs(st.dataframe),
                     )
         else:
@@ -544,54 +747,197 @@ def render_dashboard(
                 st.vega_lite_chart(
                     {
                         "data": {"values": breakdown},
-                        "mark": {"type": "bar", "cornerRadiusEnd": 4, "color": "#d93025"},
+                        "mark": {
+                            "type": "bar",
+                            "size": 28,
+                            "cornerRadiusEnd": 4,
+                            "color": "#d93025",
+                        },
                         "encoding": {
                             "y": {
                                 "field": "owasp_category",
                                 "type": "nominal",
                                 "sort": "-x",
                                 "title": None,
-                                "axis": {"labelLimit": 280},
+                                "axis": {"labelLimit": 320},
                             },
-                            "x": {"field": "count", "type": "quantitative", "title": "Violations"},
+                            "x": {
+                                "field": "count",
+                                "type": "quantitative",
+                                "title": "Violations",
+                                "axis": {"tickMinStep": 1, "format": "d"},
+                            },
+                            "tooltip": [
+                                {"field": "owasp_category", "type": "nominal", "title": "OWASP"},
+                                {"field": "count", "type": "quantitative", "title": "Violations"},
+                            ],
                         },
-                        "height": max(200, len(breakdown) * 44),
+                        "height": max(132, len(breakdown) * 44 + 84),
                     },
+                    **_opt_kwargs(
+                        st.vega_lite_chart,
+                        alt="Bar chart of policy violations by OWASP Agentic AI category",
+                        key=f"owasp_breakdown_{report_sig}",
+                    ),
                     **_stretch_kwargs(st.vega_lite_chart),
                 )
 
             st.subheader("Policy Violations")
-            table_rows = [
-                {
-                    "Rule ID": v.get("rule_id", ""),
-                    "Severity": v.get("severity", ""),
-                    "OWASP Category": v.get("owasp_category", ""),
-                    "Tool": v.get("offending_tool_name", ""),
-                    "Span ID": v.get("offending_span_id", ""),
-                    "Step": v.get("offending_step_index", ""),
-                    "Action": v.get("failure_action", ""),
-                    "Remediation": v.get("remediation", ""),
-                }
-                for v in violations
+            present_severities = [
+                sev
+                for sev in ("CRITICAL", "HIGH", "MEDIUM", "LOW")
+                if any(str(v.get("severity", "")).upper() == sev for v in violations)
             ]
-            st.dataframe(table_rows, hide_index=True, **_stretch_kwargs(st.dataframe))
+            ctrl_left, ctrl_right = st.columns([3, 1.5])
+            with ctrl_left:
+                if hasattr(st, "pills") and len(present_severities) > 1:
+                    selected_sevs = st.pills(
+                        "Filter severity",
+                        options=present_severities,
+                        selection_mode="multi",
+                        default=present_severities,
+                    )
+                else:
+                    selected_sevs = present_severities
+            with ctrl_right:
+                group_rows = st.toggle("Group by rule & tool", value=False)
+
+            active_sevs = set(selected_sevs) if selected_sevs else set(present_severities)
+            filtered_violations = [
+                v for v in violations if str(v.get("severity", "HIGH")).upper() in active_sevs
+            ]
+
+            if group_rows:
+                grouped: dict[tuple[str, str], tuple[dict[str, Any], int]] = {}
+                for v in filtered_violations:
+                    key = (
+                        str(v.get("rule_id") or "UNKNOWN"),
+                        str(v.get("offending_tool_name") or ""),
+                    )
+                    if key in grouped:
+                        first, cnt = grouped[key]
+                        grouped[key] = (first, cnt + 1)
+                    else:
+                        grouped[key] = (v, 1)
+                table_rows = [
+                    {
+                        "Rule ID": v.get("rule_id", ""),
+                        "Severity": v.get("severity", ""),
+                        "Count": cnt,
+                        "OWASP": _short_owasp_code(v.get("owasp_category", "")),
+                        "Tool": v.get("offending_tool_name", ""),
+                        "Action": v.get("failure_action", ""),
+                        "Remediation": v.get("remediation", ""),
+                    }
+                    for v, cnt in grouped.values()
+                ]
+            else:
+                has_scenarios = any(v.get("scenario_id") for v in filtered_violations)
+                table_rows = [
+                    {
+                        "Rule ID": v.get("rule_id", ""),
+                        "Severity": v.get("severity", ""),
+                        "OWASP": _short_owasp_code(v.get("owasp_category", "")),
+                        "Tool": v.get("offending_tool_name", ""),
+                        **({"Scenario": v.get("scenario_id", "")} if has_scenarios else {}),
+                        "Step": _format_step(v.get("offending_step_index")),
+                        "Action": v.get("failure_action", ""),
+                        "Remediation": v.get("remediation", ""),
+                    }
+                    for v in filtered_violations
+                ]
+
+            st.dataframe(
+                table_rows,
+                hide_index=True,
+                column_config=_violation_column_config(st),
+                **_opt_kwargs(
+                    st.dataframe,
+                    alt="Detected policy violations and remediation guidance",
+                    key=f"violations_df_{report_sig}_{int(group_rows)}_{len(table_rows)}",
+                ),
+                **_stretch_kwargs(st.dataframe),
+            )
         else:
             st.info("No policy violations detected.")
 
     with tab_trace:
+        if is_mcp and not traces:
+            st.subheader("MCP Tool Inventory & SHA-256 Pins")
+            pins = pins_map
+            violated_tools = {
+                str(v.get("offending_tool_name") or ""): str(v.get("rule_id") or "")
+                for v in violations
+            }
+            if pins:
+                pin_rows = [
+                    {
+                        "Tool": tool_name,
+                        "Status": f"FAIL ({violated_tools[tool_name]})"
+                        if tool_name in violated_tools
+                        else "VERIFIED",
+                        "SHA-256 Pin": _short_pin(digest),
+                    }
+                    for tool_name, digest in sorted(pins.items())
+                ]
+                st.table(
+                    pin_rows,
+                    **_opt_kwargs(st.table, border=True),
+                    **_stretch_kwargs(st.table),
+                )
+            else:
+                st.info("No MCP tool pins recorded in this report.")
+            return
+
         st.subheader("Execution Trace Waterfall")
-        if selected_trace is None:
+        if not traces:
             st.info(
                 "No execution trace spans found in this report. "
                 "Provide a trace JSON via `--trace` or the sidebar to inspect spans."
             )
             return
 
-        meta_c1, meta_c2, meta_c3, meta_c4 = st.columns(4)
-        meta_c1.caption(f"**Scenario:** `{selected_trace.get('scenario_id', 'unknown')}`")
-        meta_c2.caption(f"**Caller Role:** `{selected_trace.get('caller_role', 'unknown')}`")
-        meta_c3.caption(f"**Task Context:** `{selected_trace.get('task_context', 'unknown')}`")
-        meta_c4.caption(f"**Execution ID:** `{selected_trace.get('execution_id', 'unknown')}`")
+        selected_trace = traces[0]
+        if len(traces) > 1:
+            per_trace_v = [_trace_violation_count(t, violations) for t in traces]
+            labels = [
+                (
+                    f"#{idx + 1}: [FAIL · {per_trace_v[idx]}] {t.get('scenario_id', f'trace-{idx}')} "
+                    f"({t.get('task_context', 'unknown')})"
+                    if per_trace_v[idx]
+                    else f"#{idx + 1}: [PASS] {t.get('scenario_id', f'trace-{idx}')} "
+                    f"({t.get('task_context', 'unknown')})"
+                )
+                for idx, t in enumerate(traces)
+            ]
+            default_idx = next((i for i, cnt in enumerate(per_trace_v) if cnt > 0), 0)
+            selected_label = st.selectbox("Select Scenario Trace", labels, index=default_idx)
+            selected_trace = traces[labels.index(selected_label) if selected_label in labels else 0]
+
+        trace_scenario_id = selected_trace.get("scenario_id")
+        trace_violations = [
+            v
+            for v in violations
+            if not (
+                "scenario_id" in v
+                and trace_scenario_id
+                and v.get("scenario_id") != trace_scenario_id
+            )
+        ]
+        spans_raw = selected_trace.get("spans")
+        spans_list = spans_raw if isinstance(spans_raw, list) else []
+        all_rows = build_timeline_rows(spans_list, trace_violations)
+        trace_ms = _total_trace_duration_ms(all_rows)
+
+        exec_id = str(selected_trace.get("execution_id", "unknown"))
+        exec_short = exec_id[:16] + "…" if len(exec_id) > 18 else exec_id
+        dur_label = f" · **Duration:** `{trace_ms:.2f} ms`" if trace_ms is not None else ""
+        st.caption(
+            f"**Scenario:** `{selected_trace.get('scenario_id', 'unknown')}` · "
+            f"**Caller:** `{selected_trace.get('caller_role', 'unknown')}` · "
+            f"**Context:** `{selected_trace.get('task_context', 'unknown')}` · "
+            f"**Execution:** `{exec_short}`{dur_label}"
+        )
 
         if not all_rows:
             st.info("Selected trace contains no spans.")
@@ -630,6 +976,11 @@ def render_dashboard(
 
         st.vega_lite_chart(
             build_waterfall_chart_spec(filtered_rows),
+            **_opt_kwargs(
+                st.vega_lite_chart,
+                alt="Execution trace span waterfall timeline",
+                key=f"waterfall_{report_sig}_{selected_trace.get('execution_id', '0')}_{len(filtered_rows)}",
+            ),
             **_stretch_kwargs(st.vega_lite_chart),
         )
 
@@ -639,7 +990,7 @@ def render_dashboard(
             header = (
                 f"{prefix}Step {row['step_index']}: {row['name']} "
                 f"({row['span_type']}, tier={row['permission_tier']}, "
-                f"{row['duration_ns']:,} ns / {row['duration_ms']:.3f} ms)"
+                f"{row['duration_ms']:.3f} ms)"
             )
             with st.expander(header, expanded=row["violated"]):
                 if row["violated"]:
@@ -656,10 +1007,10 @@ def render_dashboard(
                     st.warning(f"Span error: {row['error_message'] or 'Unknown error'}")
 
                 st.caption(
-                    f"**Span ID:** `{row['span_id']}` · "
-                    f"**Offset:** `{row['offset_ms']:.3f} ms` (`{row['offset_ns']:,} ns`) · "
-                    f"**Approval Granted:** `{row['approval_granted']}` · "
-                    f"**Timestamps (ns):** `{row['start_time_ns']} → {row['end_time_ns']}`"
+                    f"Span ID: `{row['span_id']}` · "
+                    f"Offset: `{row['offset_ms']:.3f} ms` ({row['offset_ns']:,} ns) · "
+                    f"Duration: `{row['duration_ns']:,} ns` · "
+                    f"Approval: `{row['approval_granted']}`"
                 )
 
                 left, right = st.columns(2)
@@ -671,15 +1022,16 @@ def render_dashboard(
                         st.json(row["attributes"])
                 with right:
                     st.markdown("**Output Result (Redacted)**")
-                    if isinstance(row["output_result"], (dict, list)):
-                        st.json(row["output_result"])
+                    parsed_out, out_meta = _parse_display_output(row["output_result"])
+                    if out_meta:
+                        st.caption(out_meta)
+                    if isinstance(parsed_out, (dict, list)):
+                        st.json(parsed_out)
                     else:
                         code_kwargs: dict[str, Any] = (
-                            {"wrap_lines": True}
-                            if "wrap_lines" in inspect.signature(st.code).parameters
-                            else {}
+                            {"wrap_lines": True} if _supports_kwarg(st.code, "wrap_lines") else {}
                         )
-                        st.code(str(row["output_result"]), **code_kwargs)
+                        st.code(str(parsed_out), **code_kwargs)
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -688,6 +1040,7 @@ def main(argv: list[str] | None = None) -> None:
 
     st.set_page_config(
         page_title="SecAgent Security Audit Dashboard",
+        page_icon=":material/shield:",
         layout="wide",
     )
 
@@ -696,8 +1049,10 @@ def main(argv: list[str] | None = None) -> None:
     uploaded_trace = None
     uploaded_baseline = None
     with st.sidebar:
-        st.header("Audit Inputs")
+        st.header(":material/shield: Audit Inputs")
         report_input = st.text_input("Report JSON path", value=str(args.report))
+        if report_input.strip():
+            st.caption(f"File: `{Path(report_input.strip()).name}`")
         trace_input = st.text_input(
             "Trace JSON path (optional)",
             value=str(args.trace) if args.trace else "",
@@ -706,6 +1061,8 @@ def main(argv: list[str] | None = None) -> None:
             "Baseline Report JSON path (optional)",
             value=str(args.baseline) if args.baseline else "",
         )
+        if baseline_input.strip():
+            st.caption(f"Baseline: `{Path(baseline_input.strip()).name}`")
         if st.toggle("Upload JSON files", value=False):
             uploaded_report = st.file_uploader("Upload report.json", type=["json"])
             uploaded_trace = st.file_uploader("Upload trace.json (optional)", type=["json"])
@@ -800,22 +1157,25 @@ def main(argv: list[str] | None = None) -> None:
         "none",
     ]
 
-    with st.sidebar:
-        st.divider()
-        st.header("Span Filters")
-        violations_only = st.checkbox("Violations only", value=False)
-        selected_types = st.multiselect(
-            "Span types",
-            options=type_options,
-            default=[],
-            placeholder="All span types",
-        )
-        selected_tiers = st.multiselect(
-            "Permission tiers",
-            options=tier_options,
-            default=[],
-            placeholder="All permission tiers",
-        )
+    violations_only = False
+    selected_types: list[str] = []
+    selected_tiers: list[str] = []
+    if traces:
+        with st.sidebar:
+            st.header(":material/filter_list: Span Filters")
+            violations_only = st.checkbox("Violations only", value=False)
+            selected_types = st.multiselect(
+                "Span types",
+                options=type_options,
+                default=[],
+                placeholder="All span types",
+            )
+            selected_tiers = st.multiselect(
+                "Permission tiers",
+                options=tier_options,
+                default=[],
+                placeholder="All permission tiers",
+            )
 
     render_dashboard(
         report,

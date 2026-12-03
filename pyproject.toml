@@ -10,7 +10,7 @@ readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "Apache-2.0" }
 authors = [
-    { name = "SecAgent Team", email = "team@secagent.dev" }
+    { name = "SecAgent Team" }
 ]
 keywords = [
     "ai-agents",

@@ -38,6 +38,8 @@ _SEVERITY_BADGE = {
     "LOW": "[bold white on blue] LOW  [/]",
 }
 
+_SEVERITY_ORDER = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3}
+
 _WORDMARK = """[bold cyan]  █▀▀ █▀▀ █▀▀ ▄▀█ █▀▀ █▀▀ █▄░█ ▀█▀[/]
 [bold blue]  ▄▄█ ██▄ █▄▄ █▀█ █▄█ ██▄ █░▀█ ░█░[/]"""
 
@@ -73,7 +75,8 @@ def _workspace_status() -> list[tuple[str, str]]:
 def render_welcome_banner(console: Console, version: str) -> None:
     """Render the bare-command welcome banner with auto-detected workspace status."""
     console.print()
-    console.print(f"{_WORDMARK}   [dim]v{version} · Deterministic AI Agent Security Gate[/]")
+    console.print(_WORDMARK)
+    console.print(f"  [dim]v{version} · Deterministic AI Agent Security Gate[/]")
     console.print()
 
     status_table = Table.grid(padding=(0, 2))
@@ -99,8 +102,8 @@ def render_welcome_banner(console: Console, version: str) -> None:
         )
     )
     console.print(
-        "  [dim]Try:[/] [cyan]secagent scan --agent examples.finance_agent.agent:app[/]  "
-        "[dim]·[/]  [cyan]secagent --help[/]\n"
+        "  [dim]Try:[/] [cyan]secagent scan --agent examples.finance_agent.agent:app[/] "
+        "[dim]·[/] [cyan]--help[/]\n"
     )
 
 
@@ -173,8 +176,10 @@ def _format_evidence_summary(evidence: Any, max_len: int = 120) -> str:
 def render_owasp_strip(
     console: Console,
     violations: Sequence[dict[str, Any]],
+    *,
+    evaluated_categories: Sequence[str] | None = None,
 ) -> None:
-    """Render a compact 1-line OWASP ASI pass/fail scorecard."""
+    """Render a compact 1-line OWASP ASI pass/fail scorecard fitting within 80 columns."""
     counts: dict[str, int] = {}
     for v in violations:
         cat = str(v.get("owasp_category") or "")
@@ -182,14 +187,19 @@ def render_owasp_strip(
         if code:
             counts[code] = counts.get(code, 0) + 1
 
+    evaluated = (
+        {c.upper() for c in evaluated_categories} if evaluated_categories is not None else None
+    )
     chips: list[str] = []
     for code in _OWASP_TRACKS:
         n = counts.get(code, 0)
         if n:
             chips.append(f"[bold red]{code} ✗({n})[/]")
+        elif evaluated is not None and code not in evaluated:
+            chips.append(f"[dim]{code} –[/]")
         else:
             chips.append(f"[green]{code} ✓[/]")
-    console.print("  [dim]OWASP[/]   " + "  ".join(chips))
+    console.print("  [dim]OWASP[/] " + " ".join(chips))
 
 
 def render_violations(
@@ -199,7 +209,7 @@ def render_violations(
     max_display: int = 5,
     report_path: Path | None = None,
 ) -> None:
-    """Render Semgrep/Ruff-style diagnostic cards grouped by (rule_id, tool_name)."""
+    """Render Semgrep/Ruff-style diagnostic cards grouped by (rule_id, tool_name) and sorted by severity."""
     if not violations:
         return
 
@@ -215,7 +225,10 @@ def render_violations(
         else:
             grouped[key] = (v, 1)
 
-    groups = list(grouped.values())
+    groups = sorted(
+        grouped.values(),
+        key=lambda pair: _SEVERITY_ORDER.get(str(pair[0].get("severity") or "HIGH").upper(), 99),
+    )
     console.print()
     for v, count in groups[:max_display]:
         severity = str(v.get("severity") or "HIGH")
@@ -224,15 +237,20 @@ def render_violations(
         rule_name = escape(str(v.get("rule_name") or ""))
         owasp = escape(str(v.get("owasp_category") or "UNKNOWN"))
         tool = escape(str(v.get("offending_tool_name") or "unknown"))
-        span_id = escape(str(v.get("offending_span_id") or "unknown"))
-        step = escape(str(v.get("offending_step_index", "?")))
+        raw_span_id = str(v.get("offending_span_id") or "unknown")
+        span_id = escape(raw_span_id)
+        raw_step = v.get("offending_step_index")
+        if isinstance(raw_step, int) and not isinstance(raw_step, bool) and raw_step < 0:
+            step_suffix = " · [dim]static definition[/]"
+        else:
+            step_suffix = f" · step #{escape(str(raw_step if raw_step is not None else '?'))}"
         evidence_text = _format_evidence_summary(v.get("evidence"))
         remediation = escape(str(v.get("remediation") or ""))
         count_suffix = f" [bold yellow](×{count})[/]" if count > 1 else ""
 
         tree = Tree(f"{badge} [bold]{rule_id}[/] [dim]· {rule_name}[/]{count_suffix}")
         tree.add(f"[dim]OWASP   [/] {owasp}")
-        tree.add(f"[dim]Span    [/] [cyan]{tool}[/] ([dim]{span_id}[/]) · step #{step}")
+        tree.add(f"[dim]Span    [/] [cyan]{tool}[/] ([dim]{span_id}[/]){step_suffix}")
         if evidence_text:
             tree.add(f"[dim]Evidence[/] [dim]{escape(evidence_text)}[/]")
         if remediation:
@@ -260,9 +278,17 @@ def render_summary_card(
     elapsed_ms: float | None = None,
     violation_list: Sequence[dict[str, Any]] | None = None,
     coverage: dict[str, Any] | None = None,
+    evaluated_categories: Sequence[str] | None = None,
+    is_mcp: bool = False,
+    warn_only: bool = False,
 ) -> None:
     """Render the final verdict summary card with next-step instructions."""
-    border = "green" if status == "PASS" else ("red" if status == "FAIL" else "yellow")
+    effective_status = "WARN" if (status == "FAIL" and warn_only) else status
+    border = (
+        "green"
+        if effective_status == "PASS"
+        else ("red" if effective_status == "FAIL" else "yellow")
+    )
     verdict_style = f"bold {border}"
     artifact_parts = [str(report_path)]
     if markdown_path is not None and markdown_path != report_path:
@@ -272,12 +298,17 @@ def render_summary_card(
     artifacts = " · ".join(artifact_parts)
 
     timing = f" · {elapsed_ms:.1f} ms" if elapsed_ms is not None else ""
+    count_summary = (
+        f"Tools: {scenarios} · Violations: {violations}{timing}"
+        if is_mcp
+        else f"Scenarios: {scenarios} · Spans: {spans} · Violations: {violations}{timing}"
+    )
     grid = Table.grid(padding=(0, 2))
     grid.add_column(style="dim", width=10)
     grid.add_column()
     grid.add_row(
         "Verdict",
-        f"[{verdict_style}]{escape(status)}[/]  [dim]Scenarios: {scenarios} · Spans: {spans} · Violations: {violations}{timing}[/]",
+        f"[{verdict_style}]{escape(effective_status)}[/]  [dim]{count_summary}[/]",
     )
     if isinstance(coverage, dict) and coverage.get("total_traces"):
         rate_pct = int(round(float(coverage.get("tool_invocation_rate", 0.0)) * 100))
@@ -296,7 +327,7 @@ def render_summary_card(
 
     console.print()
     if status != "NOT_EVALUATED" and violation_list is not None:
-        render_owasp_strip(console, violation_list)
+        render_owasp_strip(console, violation_list, evaluated_categories=evaluated_categories)
         console.print()
     console.print(
         Panel(
