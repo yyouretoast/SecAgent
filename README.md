@@ -86,7 +86,7 @@ jobs:
         with:
           python-version: "3.11"
       - name: Run SecAgent Security Gate
-        uses: yyouretoast/SecAgent@main
+        uses: yyouretoast/SecAgent@v0.1.0
         with:
           agent_entrypoint: "my_agent.graph:app"
           policies: "policies/security_rules.yaml"
