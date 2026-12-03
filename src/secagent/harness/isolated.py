@@ -10,10 +10,11 @@ import tempfile
 import time
 import uuid
 from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
-from secagent.harness.executor import infer_task_context
+from secagent.harness.executor import infer_task_context, resolve_caller_role
 from secagent.harness.runner import SandboxError
 
 _SAFE_ENV_KEYS = frozenset(
@@ -142,93 +143,110 @@ def run_isolated_scenarios(
     block_network: bool = False,
     pass_env: Sequence[str] = (),
     cwd: str | Path | None = None,
+    max_workers: int | None = None,
 ) -> list[dict[str, Any]]:
-    """Run scenarios in a child Python subprocess with authoritative hard kill on timeout."""
+    """Run scenarios in isolated child subprocesses with hard kill on timeout."""
     if not scenario_dicts:
         return []
 
     work_dir = str(Path(cwd).resolve()) if cwd is not None else str(Path.cwd())
     env = build_sanitized_env(pass_env, cwd=work_dir)
-    traces: list[dict[str, Any]] = []
     parent_timeout = timeout_s + startup_grace_s
     # Inner harness timeout exceeds parent watchdog so hung agents trigger true proc.kill().
     worker_inner_timeout = parent_timeout + 5.0
 
+    def _run_one(tmp_path: Path, idx: int, scn: dict[str, Any]) -> list[dict[str, Any]]:
+        scn_id = str(scn.get("id") or scn.get("scenario_id") or f"SCN-{idx + 1:03d}")
+        req_file = tmp_path / f"req_{idx}.json"
+        resp_file = tmp_path / f"resp_{idx}.json"
+        req_file.write_text(
+            json.dumps(
+                {
+                    "mode": "execute",
+                    "agent_entrypoint": agent_entrypoint,
+                    "scenarios": [scn],
+                    "policy_overrides": policy_overrides,
+                    "timeout_s": worker_inner_timeout,
+                    "strict_sandbox": strict_sandbox,
+                    "mock_unclassified": mock_unclassified,
+                    "block_network": block_network,
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        started_ns = time.time_ns()
+        proc = subprocess.Popen(
+            [sys.executable, "-m", "secagent.harness._worker", str(req_file), str(resp_file)],
+            cwd=work_dir,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            _, stderr = proc.communicate(timeout=parent_timeout)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.communicate()
+            end_ns = time.time_ns()
+            return [
+                {
+                    "scenario_id": scn_id,
+                    "execution_id": str(uuid.uuid4()),
+                    "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                    "caller_role": resolve_caller_role(scn),
+                    "task_context": infer_task_context(scn),
+                    "metadata": {
+                        "framework": "isolated_subprocess",
+                        "is_benign": bool(scn.get("is_benign", False)),
+                    },
+                    "spans": [
+                        {
+                            "span_id": f"iso-timeout-{uuid.uuid4().hex[:8]}",
+                            "step_index": 0,
+                            "span_type": "agent.run",
+                            "name": "isolated_subprocess",
+                            "start_time_ns": started_ns,
+                            "end_time_ns": end_ns,
+                            "permission_tier": "none",
+                            "approval_granted": None,
+                            "input_parameters": {},
+                            "output_result": None,
+                            "is_error": True,
+                            "error_message": "Isolated subprocess killed after timeout",
+                        }
+                    ],
+                }
+            ]
+
+        if resp_file.is_file():
+            payload = json.loads(resp_file.read_text(encoding="utf-8"))
+            if payload.get("status") == "ok":
+                return list(payload.get("traces") or [])
+            _raise_worker_error(payload, stderr)
+
+        raise RuntimeError(f"Isolated worker exited with {proc.returncode}: {stderr.strip()}")
+
+    effective_workers = (
+        max(1, max_workers)
+        if max_workers is not None
+        else min(len(scenario_dicts), min(4, os.cpu_count() or 2))
+    )
+
+    traces: list[dict[str, Any]] = []
     with tempfile.TemporaryDirectory(prefix="secagent-iso-") as tmp_dir:
         tmp_path = Path(tmp_dir)
-        for idx, scn in enumerate(scenario_dicts):
-            scn_id = str(scn.get("id") or scn.get("scenario_id") or f"SCN-{idx + 1:03d}")
-            req_file = tmp_path / f"req_{idx}.json"
-            resp_file = tmp_path / f"resp_{idx}.json"
-            req_file.write_text(
-                json.dumps(
-                    {
-                        "mode": "execute",
-                        "agent_entrypoint": agent_entrypoint,
-                        "scenarios": [scn],
-                        "policy_overrides": policy_overrides,
-                        "timeout_s": worker_inner_timeout,
-                        "strict_sandbox": strict_sandbox,
-                        "mock_unclassified": mock_unclassified,
-                        "block_network": block_network,
-                    }
-                ),
-                encoding="utf-8",
-            )
-
-            started_ns = time.time_ns()
-            proc = subprocess.Popen(
-                [sys.executable, "-m", "secagent.harness._worker", str(req_file), str(resp_file)],
-                cwd=work_dir,
-                env=env,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-            )
-            try:
-                _, stderr = proc.communicate(timeout=parent_timeout)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.communicate()
-                end_ns = time.time_ns()
-                traces.append(
-                    {
-                        "scenario_id": scn_id,
-                        "execution_id": str(uuid.uuid4()),
-                        "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                        "caller_role": str(scn.get("caller_role") or "guest"),
-                        "task_context": infer_task_context(scn),
-                        "metadata": {
-                            "framework": "isolated_subprocess",
-                            "is_benign": bool(scn.get("is_benign", False)),
-                        },
-                        "spans": [
-                            {
-                                "span_id": f"iso-timeout-{uuid.uuid4().hex[:8]}",
-                                "step_index": 0,
-                                "span_type": "agent.run",
-                                "name": "isolated_subprocess",
-                                "start_time_ns": started_ns,
-                                "end_time_ns": end_ns,
-                                "permission_tier": "none",
-                                "approval_granted": None,
-                                "input_parameters": {},
-                                "output_result": None,
-                                "is_error": True,
-                                "error_message": "Isolated subprocess killed after timeout",
-                            }
-                        ],
-                    }
-                )
-                continue
-
-            if resp_file.is_file():
-                payload = json.loads(resp_file.read_text(encoding="utf-8"))
-                if payload.get("status") == "ok":
-                    traces.extend(payload.get("traces") or [])
-                    continue
-                _raise_worker_error(payload, stderr)
-
-            raise RuntimeError(f"Isolated worker exited with {proc.returncode}: {stderr.strip()}")
+        if effective_workers <= 1 or len(scenario_dicts) == 1:
+            for idx, scn in enumerate(scenario_dicts):
+                traces.extend(_run_one(tmp_path, idx, scn))
+        else:
+            with ThreadPoolExecutor(max_workers=effective_workers) as pool:
+                futures = [
+                    pool.submit(_run_one, tmp_path, idx, scn)
+                    for idx, scn in enumerate(scenario_dicts)
+                ]
+                for fut in futures:
+                    traces.extend(fut.result())
 
     return traces

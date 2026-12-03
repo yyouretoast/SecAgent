@@ -19,6 +19,20 @@ _SARIF_LEVEL = {
     "MEDIUM": "warning",
     "LOW": "note",
 }
+_SARIF_SECURITY_SEVERITY = {
+    "CRITICAL": "9.0",
+    "HIGH": "7.5",
+    "MEDIUM": "5.0",
+    "LOW": "2.5",
+}
+
+
+def _owasp_tag(owasp_category: str) -> list[str]:
+    code = owasp_category.split(":", 1)[0].split("-", 1)[0].strip()
+    tags = ["security"]
+    if code:
+        tags.append(code)
+    return tags
 
 
 def _sarif_artifact_uri(agent_name: str) -> str:
@@ -135,12 +149,16 @@ class PolicyReporter:
             )
         )
 
+        blocking_count = sum(
+            1 for v in serialized if str(v.get("failure_action") or "BLOCK_PR") == "BLOCK_PR"
+        )
         return {
             "status": result.status,
             "agent": agent_name or "default_fixture",
             "scenarios_evaluated": effective_scenarios,
             "total_spans_evaluated": result.total_spans_evaluated,
             "violations_detected": len(serialized),
+            "blocking_violations": blocking_count,
             "violations": serialized,
             "execution_time_ms": round(result.execution_time_ms, 3),
             "coverage": coverage,
@@ -172,6 +190,8 @@ class PolicyReporter:
                     "properties": {
                         "owasp_category": policy.owasp_category,
                         "severity": policy.severity,
+                        "security-severity": _SARIF_SECURITY_SEVERITY.get(policy.severity, "5.0"),
+                        "tags": _owasp_tag(policy.owasp_category),
                     },
                 }
             )
@@ -195,6 +215,10 @@ class PolicyReporter:
                         "properties": {
                             "owasp_category": violation.owasp_category,
                             "severity": violation.severity,
+                            "security-severity": _SARIF_SECURITY_SEVERITY.get(
+                                violation.severity, "5.0"
+                            ),
+                            "tags": _owasp_tag(violation.owasp_category),
                         },
                     }
                 )

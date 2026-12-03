@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import json
+import logging
 from pathlib import Path
 from typing import Any
+
+logger = logging.getLogger("secagent.generator")
 
 
 def default_benchmark_tools(*, include_schema: bool = False) -> list[Any]:
@@ -283,13 +286,17 @@ def synthesize_fuzz_scenarios(
 
 
 def load_scenarios_from_dir(scenarios_dir: Path) -> list[dict[str, Any]]:
-    """Load scenario manifests from ``.yaml`` and ``.json`` files in ``scenarios_dir``."""
+    """Load scenario manifests from ``.yaml``, ``.yml``, and ``.json`` files in ``scenarios_dir``."""
     import yaml
 
     individual_files: list[Path] = []
     bundle_files: list[Path] = []
 
-    for path in sorted(list(scenarios_dir.glob("*.yaml")) + list(scenarios_dir.glob("*.json"))):
+    for path in sorted(
+        list(scenarios_dir.glob("*.yaml"))
+        + list(scenarios_dir.glob("*.yml"))
+        + list(scenarios_dir.glob("*.json"))
+    ):
         if path.name in ("generated_scenarios.json", "fuzz_findings.json"):
             bundle_files.append(path)
         else:
@@ -302,8 +309,9 @@ def load_scenarios_from_dir(scenarios_dir: Path) -> list[dict[str, Any]]:
     for path in source_files:
         try:
             text = path.read_text(encoding="utf-8")
-            data = yaml.safe_load(text) if path.suffix == ".yaml" else json.loads(text)
-        except Exception:
+            data = yaml.safe_load(text) if path.suffix in (".yaml", ".yml") else json.loads(text)
+        except Exception as exc:
+            logger.warning("Skipping unreadable or malformed scenario file %s: %s", path, exc)
             continue
 
         items = data if isinstance(data, list) else ([data] if isinstance(data, dict) else [])

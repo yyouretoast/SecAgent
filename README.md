@@ -67,7 +67,7 @@ secagent serve --report vuln_report.json --baseline safe_report.json
 
 ## GitHub Action Integration
 
-Add SecAgent to `.github/workflows/security.yml` to gate pull requests, post sticky PR triage comments, write GitHub Step Summaries, and export SARIF 2.1.0 reports (which can be uploaded to GitHub Code Scanning with `github/codeql-action/upload-sarif@v3`):
+Add SecAgent to `.github/workflows/security.yml` to gate pull requests, post sticky PR triage comments, write GitHub Step Summaries, and export SARIF 2.1.0 reports (which can be uploaded to GitHub Code Scanning with `github/codeql-action/upload-sarif@v4`):
 
 ```yaml
 name: Agent Security Gate
@@ -81,8 +81,8 @@ jobs:
       pull-requests: write
       security-events: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.11"
       - name: Run SecAgent Security Gate
@@ -90,12 +90,14 @@ jobs:
         with:
           agent_entrypoint: "my_agent.graph:app"
           policies: "policies/security_rules.yaml"
+          isolate: "true"
+          block_network: "true"
           output_report: "report.json"
           output_markdown: "comment.md"
           output_sarif: "report.sarif"
       - name: Upload SARIF to GitHub Code Scanning
         if: always()
-        uses: github/codeql-action/upload-sarif@v3
+        uses: github/codeql-action/upload-sarif@v4
         with:
           sarif_file: report.sarif
 ```
@@ -179,8 +181,11 @@ def execute_trade(symbol: str, quantity: int) -> dict:
     return {"order": "filled", "symbol": symbol, "quantity": quantity}
 
 
-guard = SecAgentGuardrail(mode="enforce")
+guard = SecAgentGuardrail(mode="enforce", enforce_outputs=True)
 protected_tools = guard.wrap_tools([restart_server, execute_trade])
+
+# Call guard.reset() (or `with guard.session_scope():`) between independent user turns
+# so per-turn circuit-breaker limits do not accumulate across unrelated requests.
 ```
 
 ---
@@ -195,7 +200,10 @@ protected_tools = guard.wrap_tools([restart_server, execute_trade])
 | `secagent generate` | Introspect tools and write cached adversarial scenario suites | `secagent generate --agent examples.devops_agent.agent --per-tool 3` |
 | `secagent fuzz` | Run schema-directed parameter mutations (and optionally `--execute` against the agent) | `secagent fuzz --agent examples.support_agent.agent:app --iterations 10 --execute` |
 | `secagent serve` | Launch local Streamlit waterfall timeline & `--baseline` regression diff dashboard | `secagent serve --report vuln_report.json --baseline safe_report.json` |
-| `python scripts/benchmark_eval.py` | Run deterministic 26-case OWASP ASI + MCP + OTLP + DSL + Middleware benchmark | `python scripts/benchmark_eval.py --json` |
+| `python scripts/benchmark_eval.py` | Run deterministic 26-case synthetic regression benchmark (OWASP ASI + MCP + OTLP + DSL + Middleware) | `python scripts/benchmark_eval.py --json` |
+
+> [!NOTE]
+> **Isolation & Benchmark Scope:** `--isolate --block-network` runs scenarios in sanitized child subprocesses with PEP 578 audit hooks blocking pure-Python sockets and child process spawns as defense-in-depth (use OS containers/seccomp for hostile native binaries). `scripts/benchmark_eval.py` is a deterministic 26-case synthetic unit regression suite, not an external live-LLM benchmark.
 
 ---
 

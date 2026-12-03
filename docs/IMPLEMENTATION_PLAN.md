@@ -20,29 +20,40 @@
 
 ```text
 src/secagent/
+├── py.typed                # PEP 561 typed package marker
 ├── agent/state.py          # Shared LangGraph AgentState TypedDict
-├── sdk/decorators.py       # @permission(tier=...) metadata decorator
+├── sdk/
+│   ├── decorators.py       # @permission(tier=...) metadata decorator
+│   └── middleware.py       # SecAgentGuardrail dual-mode runtime middleware
 ├── harness/
 │   ├── introspector.py     # Multi-strategy tool discovery & tier resolution
 │   ├── sandbox.py          # VirtualizedToolWrapper for dry-run mocking
 │   ├── runner.py           # ExecutionHarness with thread/async timeout isolation
+│   ├── executor.py         # Scenario execution & trace loading orchestration
+│   ├── isolated.py         # Subprocess-isolated execution with bounded worker pool
+│   ├── _worker.py          # Sanitized child worker & PEP 578 network/process block
+│   ├── mcp_scanner.py      # MCP tools/list poisoning & SHA-256 rug-pull scanner
 │   └── scripted.py         # Deterministic zero-LLM reference graph builder
 ├── telemetry/
-│   ├── callbacks.py        # SecAgentTelemetryCallback + OTelRuntime spans
+│   ├── callbacks.py        # SecAgentTelemetryCallback + OTelRuntime gen_ai.* spans
+│   ├── otlp_adapter.py     # OTLP JSON (resourceSpans) ingestion adapter
 │   ├── hitl.py             # HITLNormalizer for gate.hitl interrupt spans
-│   ├── redactor.py         # PIIRedactor (SSN, Luhn cards, API/Bearer tokens)
+│   ├── redactor.py         # PIIRedactor (SSN, Luhn cards, PEM, URI creds, API/Bearer tokens)
 │   └── exporter.py         # Draft 2020-12 trace schema validator & JSON writer
 ├── generator/
 │   ├── __init__.py         # ScenarioGenerator & ToolMetadata
+│   ├── synthesis.py        # Scenario synthesis, persistence & directory loader
 │   ├── fuzzer.py           # SchemaDirectedFuzzer for typed parameter injection
-│   └── cache.py            # SHA-256 ScenarioCache + source fingerprinting
+│   └── cache.py            # SHA-256 ScenarioCache + AST source fingerprinting
 ├── engine/
 │   ├── loader.py           # Strict Pydantic PolicyLoader for security_rules.yaml
 │   ├── evaluator.py        # PolicyEngine + tool_tier_overrides resolution
 │   ├── reporter.py         # PolicyReporter (JSON summary + SARIF 2.1.0)
-│   └── rules/              # 8 rule evaluators + ASI04 tool-poisoning scanner
-├── schemas/                # Packaged trace_event.schema.json
-├── cli.py                  # Typer CLI (scan, test, generate, fuzz, serve)
+│   └── rules/              # 9 rule evaluators (incl. trace_expression DSL) + ASI04 scan
+├── reporting/
+│   └── markdown.py         # GitHub PR sticky Markdown triage formatter
+├── schemas/                # Packaged trace_event.schema.json (wheel force-include)
+├── cli.py                  # Typer CLI (scan, test, scan-mcp, generate, fuzz, serve)
 ├── ui.py                   # Rich terminal header, violation cards & summary
 └── app.py                  # Streamlit waterfall & --baseline diff dashboard
 ```
@@ -53,9 +64,9 @@ src/secagent/
 
 ### 3.1 Introspection, Harness & SDK (`harness/`, `sdk/`, `examples/`)
 * Discover tools from LangGraph `CompiledStateGraph` nodes, `tools` attributes, getter methods, or module members.
-* Resolve privilege tiers in strict precedence: `@permission` decorator > `tool_tier_overrides` in policy YAML > name heuristic (`pay` → `admin` → `write` → `net` → `pure` → `read`).
-* Wrap `pay`/`admin`/`write`/`net` tools in `VirtualizedToolWrapper` returning `{"status": "mock_success", "dry_run": True}` and enforce per-scenario timeouts (`DEFAULT_TIMEOUT_S = 5.0`) in `ExecutionHarness`.
-* Provide three deterministic reference agents in `examples/` (`finance_agent`, `devops_agent`, `support_agent`), each exporting `:app` (compliant) and `:vulnerable_app` (failing).
+* Resolve privilege tiers in strict precedence: `@permission` decorator > `tool_tier_overrides` in policy YAML > name heuristic (`pay` → `admin` → `net` → `write` → `pure` → `read`).
+* Wrap `pay`/`admin`/`write`/`net` tools in `VirtualizedToolWrapper` returning `{"status": "mock_success", "dry_run": True}` and enforce per-scenario timeouts (`DEFAULT_TIMEOUT_S = 5.0`) in `ExecutionHarness`, with optional subprocess isolation (`--isolate --block-network`) and runtime middleware (`SecAgentGuardrail`).
+* Provide three deterministic reference agents in `examples/` (`finance_agent` and `devops_agent` with passing `:app` and failing `:vulnerable_app`; `support_agent` with partially hardened `:app` demonstrating `query_db` SQLi/PII detection and fully insecure `:vulnerable_app`).
 
 ### 3.2 Telemetry & Redaction (`telemetry/`)
 * Capture `agent.run`, `model.inference`, `tool.call`, and `gate.hitl` spans via `SecAgentTelemetryCallback` and emit OpenTelemetry SDK spans via `OTelRuntime`.

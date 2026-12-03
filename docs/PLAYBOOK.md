@@ -1,7 +1,7 @@
 # Team Implementation Playbook
 
 **Target**: Graduation Project Capstone (DEPI Agentic AI Track)  
-**Deadline**: Late November 2026 (~5 Weeks Remaining)  
+**Status**: Implemented & Verified (v0.1.0)  
 **Budget**: 4–6 hours/week per student (5 students total)  
 **Deliverable**: GitHub Action and CLI scanner that evaluates autonomous AI agents in CI/CD and blocks pull requests on invariant violations.  
 **Companion Documents**:

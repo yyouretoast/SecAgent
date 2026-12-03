@@ -47,6 +47,7 @@ def _install_network_block() -> None:
             "os.system",
             "os.posix_spawn",
             "os.exec",
+            "os.startfile",
         }
     )
 

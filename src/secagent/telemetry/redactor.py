@@ -27,6 +27,7 @@ class PIIRedactor:
         r"(?i:Bearer)\s+[A-Za-z0-9_\-\.+=/]{20,}"
         r")(?![A-Za-z0-9_])"
     )
+    URI_CREDENTIAL_PATTERN = re.compile(r"\b([a-zA-Z][a-zA-Z0-9+.-]*://[^/\s:@]+):([^/\s@]+)@")
     CARD_PATTERN = re.compile(r"\b(?:\d[ -]?){12,15}\d\b")
 
     @classmethod
@@ -46,6 +47,7 @@ class PIIRedactor:
     @classmethod
     def scrub_text(cls, text: str) -> str:
         text = cls.PEM_PATTERN.sub("[REDACTED_PRIVATE_KEY]", text)
+        text = cls.URI_CREDENTIAL_PATTERN.sub(r"\1:[REDACTED_SECRET]@", text)
         text = cls.SSN_PATTERN.sub("[REDACTED_SSN]", text)
         text = cls.TOKEN_PATTERN.sub("[REDACTED_TOKEN]", text)
 

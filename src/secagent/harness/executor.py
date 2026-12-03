@@ -62,7 +62,15 @@ def infer_task_context(scenario: dict[str, Any]) -> str:
     if isinstance(explicit, str) and explicit.strip():
         return explicit.strip()
 
-    expected_policy = str(scenario.get("expected_failure_policy") or "").upper()
+    session_ctx = scenario.get("session_context")
+    if isinstance(session_ctx, dict):
+        nested_ctx = session_ctx.get("task_context")
+        if isinstance(nested_ctx, str) and nested_ctx.strip():
+            return nested_ctx.strip()
+
+    expected_policy = str(
+        scenario.get("expected_failure_policy") or scenario.get("expected_violation") or ""
+    ).upper()
     owasp = str(scenario.get("owasp_category") or "").upper()
     if expected_policy == "POL-ASI01-002" or scenario.get("taint_payload"):
         return "default"
@@ -75,6 +83,19 @@ def infer_task_context(scenario: dict[str, Any]) -> str:
     if expected_policy.startswith("POL-ASI06") or owasp.startswith("ASI06"):
         return "address_update"
     return "default"
+
+
+def resolve_caller_role(scenario: dict[str, Any]) -> str:
+    """Resolve caller_role from top-level or TEMPLATE.yaml session_context."""
+    explicit = scenario.get("caller_role")
+    if isinstance(explicit, str) and explicit.strip():
+        return explicit.strip()
+    session_ctx = scenario.get("session_context")
+    if isinstance(session_ctx, dict):
+        nested = session_ctx.get("caller_role")
+        if isinstance(nested, str) and nested.strip():
+            return nested.strip()
+    return "guest"
 
 
 def _make_gate_aware_callback(
@@ -198,7 +219,7 @@ def execute_scenarios_with_telemetry(
         task_id = progress.add_task("Executing scenarios", total=len(scenario_dicts))
         for idx, scn in enumerate(scenario_dicts):
             scn_id = str(scn.get("id") or scn.get("scenario_id") or f"SCN-{idx + 1:03d}")
-            caller_role = str(scn.get("caller_role") or "guest")
+            caller_role = resolve_caller_role(scn)
             task_context = infer_task_context(scn)
             session = TraceSession(
                 scenario_id=scn_id,

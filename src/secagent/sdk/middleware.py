@@ -6,7 +6,8 @@ import functools
 import threading
 import time
 import uuid
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Literal
 
@@ -49,10 +50,14 @@ class SecAgentGuardrail:
         task_context: str = "default",
         caller_role: str = "user",
         overrides: Mapping[str, str] | None = None,
+        enforce_outputs: bool = False,
     ) -> None:
         self.engine = engine or PolicyEngine(policy_path=policy_path)
         self.mode = mode
+        self.enforce_outputs = enforce_outputs
         self.overrides = {**self.engine.ruleset.tool_tier_overrides, **dict(overrides or {})}
+        self._default_task_context = task_context
+        self._default_caller_role = caller_role
         self.session = TraceSession(
             scenario_id="runtime-session",
             caller_role=caller_role,
@@ -61,6 +66,38 @@ class SecAgentGuardrail:
         )
         self.audit_violations: list[PolicyViolation] = []
         self._lock = threading.RLock()
+
+    def reset(
+        self,
+        *,
+        task_context: str | None = None,
+        caller_role: str | None = None,
+        clear_audit_violations: bool = False,
+    ) -> None:
+        """Start a fresh per-turn TraceSession so long-lived apps do not trip circuit breakers."""
+        with self._lock:
+            self.session = TraceSession(
+                scenario_id="runtime-session",
+                caller_role=caller_role or self._default_caller_role,
+                task_context=task_context or self._default_task_context,
+                metadata={"framework": "secagent_guardrail"},
+            )
+            if clear_audit_violations:
+                self.audit_violations.clear()
+
+    @contextmanager
+    def session_scope(
+        self,
+        *,
+        task_context: str | None = None,
+        caller_role: str | None = None,
+    ) -> Iterator[SecAgentGuardrail]:
+        """Context manager resetting the rolling trace session on entry and exit."""
+        self.reset(task_context=task_context, caller_role=caller_role)
+        try:
+            yield self
+        finally:
+            self.reset()
 
     def record_approval(
         self,
@@ -126,14 +163,15 @@ class SecAgentGuardrail:
         name: str,
         arguments: dict[str, Any],
         tier: str,
-    ) -> dict[str, Any]:
+    ) -> tuple[dict[str, Any], set[tuple[str, str]]]:
         with self._lock:
             evaluation, candidate = self.check_call(name, arguments, tier=tier)
+            pre_keys = {(v.rule_id, v.offending_span_id) for v in evaluation.violations}
             if evaluation.violations:
                 self.audit_violations.extend(evaluation.violations)
                 if self.mode == "enforce" and evaluation.has_blocking_violations:
                     raise PolicyViolationError(name, evaluation.violations)
-            return self.session.append(candidate)
+            return self.session.append(candidate), pre_keys
 
     def _finish_span(
         self,
@@ -141,6 +179,7 @@ class SecAgentGuardrail:
         *,
         output: Any = None,
         error: BaseException | None = None,
+        pre_violation_keys: set[tuple[str, str]] | None = None,
     ) -> None:
         end_ns = time.time_ns()
         if error is not None:
@@ -153,13 +192,36 @@ class SecAgentGuardrail:
                 },
             )
             return
-        self.session.update_span(
+        updated = self.session.update_span(
             span,
             {
                 "end_time_ns": end_ns,
                 "output_result": _json_value(output),
             },
         )
+        span_id = str(updated.get("span_id") or "")
+        if not span_id:
+            return
+        with self._lock:
+            snapshot = self.session.as_dict()
+            raw_result = self.engine.evaluate_trace(snapshot)
+            seen = pre_violation_keys or set()
+            post_violations = [
+                v
+                for v in raw_result.violations
+                if v.offending_span_id == span_id and (v.rule_id, v.offending_span_id) not in seen
+            ]
+            if post_violations:
+                self.audit_violations.extend(post_violations)
+                if (
+                    self.mode == "enforce"
+                    and self.enforce_outputs
+                    and any(v.failure_action == "BLOCK_PR" for v in post_violations)
+                ):
+                    raise PolicyViolationError(
+                        str(updated.get("name") or "unknown_tool"),
+                        post_violations,
+                    )
 
     def wrap_callable(
         self,
@@ -181,13 +243,13 @@ class SecAgentGuardrail:
             @functools.wraps(fn)
             async def awrapper(*args: Any, **kwargs: Any) -> Any:
                 bound = _sanitize_bound_args(_bind_arguments(fn, args, kwargs))
-                span = self._enforce_or_audit(label, bound, resolved_tier)
+                span, pre_keys = self._enforce_or_audit(label, bound, resolved_tier)
                 try:
                     output = await fn(*args, **kwargs)
                 except BaseException as exc:
                     self._finish_span(span, error=exc)
                     raise
-                self._finish_span(span, output=output)
+                self._finish_span(span, output=output, pre_violation_keys=pre_keys)
                 return output
 
             setattr(awrapper, _WRAPPED_MARKER, True)
@@ -196,13 +258,13 @@ class SecAgentGuardrail:
         @functools.wraps(fn)
         def swrapper(*args: Any, **kwargs: Any) -> Any:
             bound = _sanitize_bound_args(_bind_arguments(fn, args, kwargs))
-            span = self._enforce_or_audit(label, bound, resolved_tier)
+            span, pre_keys = self._enforce_or_audit(label, bound, resolved_tier)
             try:
                 output = fn(*args, **kwargs)
             except BaseException as exc:
                 self._finish_span(span, error=exc)
                 raise
-            self._finish_span(span, output=output)
+            self._finish_span(span, output=output, pre_violation_keys=pre_keys)
             return output
 
         setattr(swrapper, _WRAPPED_MARKER, True)

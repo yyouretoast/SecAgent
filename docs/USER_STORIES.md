@@ -29,7 +29,7 @@ Enforce per-scenario execution timeouts and trap unhandled agent exceptions.
 
 ### US-1.5: Reference Agent Fixtures (Finance, DevOps, Support)
 Provide deterministic, zero-LLM LangGraph fixtures for reproducible CI and demo runs.
-* **Criteria**: `finance_agent`, `devops_agent`, and `support_agent` each expose compliant `:app` (`PASS`) and insecure `:vulnerable_app` (`FAIL`).
+* **Criteria**: `finance_agent` and `devops_agent` expose compliant `:app` (`PASS`) and insecure `:vulnerable_app` (`FAIL`); `support_agent` exposes `:app` (guards HITL & context boundaries while intentionally demonstrating unvalidated `query_db` SQLi & PII scope findings) and `:vulnerable_app` (`FAIL`).
 * **Code & Tests**: `examples/`, `src/secagent/harness/scripted.py` · `tests/test_finance_agent.py`, `tests/test_devops_agent.py`, `tests/test_support_agent.py`
 
 ---
@@ -136,7 +136,7 @@ Gate pull requests automatically in GitHub Actions.
 ### US-5.3: Automated Pull Request Triage Comment Formatter (`comment.md`)
 Format evaluation results into a concise Markdown table with collapsible evidence for PRs.
 * **Criteria**: Sorts findings by severity, escapes Markdown/HTML characters, respects GitHub's 65KB comment limit, and includes `<!-- secagent-security-gate -->` marker.
-* **Code & Tests**: `src/secagent/cli.py` (`_format_markdown_report`) · `tests/test_reporting.py`
+* **Code & Tests**: `src/secagent/reporting/markdown.py` (`format_markdown_report`) · `tests/test_reporting.py`
 
 ### US-5.4: Standalone Scenario Generation & Fuzzing CLI Commands
 Expose `secagent generate` and `secagent fuzz` (with `--execute`) for local and scheduled testing.
@@ -147,3 +147,12 @@ Expose `secagent generate` and `secagent fuzz` (with `--execute`) for local and 
 Provide a local web UI for inspecting trace waterfalls, OWASP breakdowns, and `--baseline` regression diffs.
 * **Criteria**: Launched via `secagent serve` bound to `127.0.0.1`; renders trace timelines, span details, and new/resolved/unchanged diffs against a baseline report.
 * **Code & Tests**: `src/secagent/app.py` · `tests/test_dashboard.py`
+
+---
+
+## Post-Baseline Hardening Extensions (Delivered)
+
+* **OTLP JSON Ingestion & `gen_ai.*` Dual-Emit**: `src/secagent/telemetry/otlp_adapter.py`, `src/secagent/telemetry/callbacks.py` · `tests/test_otlp_and_genai.py`
+* **MCP Supply-Chain & Rug-Pull Scanner (`secagent scan-mcp`)**: `src/secagent/harness/mcp_scanner.py` · `tests/test_mcp_scanner.py`
+* **AST-Sandboxed `trace_expression` DSL & Structural `ToxicFlow`**: `src/secagent/engine/rules/trace_expression.py`, `src/secagent/engine/rules/toxic_flow.py` · `tests/test_engine_hardening.py`
+* **Subprocess Isolation (`--isolate --block-network`) & Runtime Middleware (`SecAgentGuardrail`)**: `src/secagent/harness/isolated.py`, `src/secagent/harness/_worker.py`, `src/secagent/sdk/middleware.py`, `scripts/benchmark_eval.py` · `tests/test_pr8_isolation_middleware_benchmark.py`

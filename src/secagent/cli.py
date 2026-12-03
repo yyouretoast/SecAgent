@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import contextvars
 import importlib.util
 import json
 import subprocess
 import sys
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -74,6 +77,22 @@ app = typer.Typer(
     rich_markup_mode="rich",
 )
 console = Console()
+_ERR_CONSOLE: contextvars.ContextVar[Console | None] = contextvars.ContextVar(
+    "secagent_err_console", default=None
+)
+
+
+def _error_console() -> Console:
+    return _ERR_CONSOLE.get() or console
+
+
+@contextmanager
+def _scoped_error_console(target: Console) -> Iterator[None]:
+    token = _ERR_CONSOLE.set(target)
+    try:
+        yield
+    finally:
+        _ERR_CONSOLE.reset(token)
 
 
 @app.callback(invoke_without_command=True)
@@ -100,6 +119,7 @@ def _discover_raw_tools(generator: Any, target: Any, mod: Any) -> list[Any]:
 
 def _resolve_policy_overrides(policies: Path | None) -> dict[str, str]:
     """Load tool_tier_overrides from the policy YAML file or packaged defaults."""
+    out = _error_console()
     if policies is None or (
         policies == Path("policies/security_rules.yaml") and not policies.exists()
     ):
@@ -108,9 +128,7 @@ def _resolve_policy_overrides(policies: Path | None) -> dict[str, str]:
         try:
             return dict(PolicyLoader(None).load().tool_tier_overrides)
         except PolicyLoadError as exc:
-            console.print(
-                f"[yellow]Warning: Could not load packaged policy overrides ({exc})[/yellow]"
-            )
+            out.print(f"[yellow]Warning: Could not load packaged policy overrides ({exc})[/yellow]")
             return {}
     if not policies.exists():
         return {}
@@ -121,7 +139,7 @@ def _resolve_policy_overrides(policies: Path | None) -> dict[str, str]:
     try:
         return load_policy_overrides(policies)
     except (HarnessLoadError, OSError, yaml.YAMLError) as exc:
-        console.print(f"[yellow]Warning: Could not load policy overrides ({exc})[/yellow]")
+        out.print(f"[yellow]Warning: Could not load policy overrides ({exc})[/yellow]")
         return {}
 
 
@@ -133,6 +151,7 @@ def _resolve_agent_target(
     include_schema: bool = False,
 ) -> tuple[Any, Any, list[Any]]:
     """Resolve an explicit agent entrypoint fail-closed, or fall back when omitted."""
+    out = _error_console()
     if not agent_entrypoint:
         return (
             None,
@@ -155,14 +174,14 @@ def _resolve_agent_target(
         raw_tools = _discover_raw_tools(generator, target, mod)
         discovered = generator.introspect_tools(raw_tools, policy_overrides=overrides)
     except Exception as exc:
-        console.print(
+        out.print(
             f"[red]Error loading agent entrypoint '{escape_markup(agent_entrypoint)}': "
             f"{escape_markup(str(exc))}[/red]"
         )
         raise typer.Exit(code=1) from exc
 
     if not discovered:
-        console.print(
+        out.print(
             f"[red]No tools discovered for agent entrypoint "
             f"'{escape_markup(agent_entrypoint)}'.[/red]"
         )
@@ -175,10 +194,11 @@ def _fingerprint_agent_source(module: Any) -> str:
     """Fingerprint agent source and turn unsafe cache identity into a CLI error."""
     from secagent.generator.cache import AgentFingerprintError, agent_source_fingerprint
 
+    out = _error_console()
     try:
         return agent_source_fingerprint(module)
     except AgentFingerprintError as exc:
-        console.print(f"[red]Error fingerprinting agent source: {escape_markup(str(exc))}[/red]")
+        out.print(f"[red]Error fingerprinting agent source: {escape_markup(str(exc))}[/red]")
         raise typer.Exit(code=1) from exc
 
 
@@ -514,11 +534,12 @@ def scan(
                 )
                 raise typer.Exit(code=1)
         else:
-            target, mod, target_tools = _resolve_agent_target(
-                generator,
-                agent_entrypoint,
-                overrides,
-            )
+            with _scoped_error_console(err_console):
+                target, mod, target_tools = _resolve_agent_target(
+                    generator,
+                    agent_entrypoint,
+                    overrides,
+                )
 
         tp_cfg = engine.ruleset.tool_poisoning
         tool_def_violations = (
@@ -537,14 +558,14 @@ def scan(
             from secagent.generator.cache import ScenarioCache
 
             cache = ScenarioCache(Path(".secagent/cache"))
+            with _scoped_error_console(err_console):
+                fp = source_fp if source_fp is not None else _fingerprint_agent_source(mod)
             key = cache.key(
                 tools=target_tools,
                 policy_overrides=overrides,
                 seed=seed,
                 settings={"mode": "whole_suite", "scenarios_per_tool": 2},
-                source_fingerprint=(
-                    source_fp if source_fp is not None else _fingerprint_agent_source(mod)
-                ),
+                source_fingerprint=fp,
             )
             scenario_dicts = cache.load(key)
             if scenario_dicts is None:
@@ -565,7 +586,9 @@ def scan(
         else:
             scenario_dicts = _load_scenarios_from_dir(scenarios)
             scenarios_count = len(scenario_dicts) or len(
-                list(scenarios.glob("*.yaml")) + list(scenarios.glob("*.json"))
+                list(scenarios.glob("*.yaml"))
+                + list(scenarios.glob("*.yml"))
+                + list(scenarios.glob("*.json"))
             )
 
         from secagent.harness.runner import SandboxError
@@ -718,8 +741,10 @@ def scan(
                 violation_list=report.get("violations") or [],
                 coverage=report.get("coverage"),
             )
-        if report["status"] == "FAIL":
+        if report["status"] == "FAIL" and exit_code != 0:
             console.print(f"[bold red]{message}[/bold red]")
+        elif report["status"] == "FAIL":
+            console.print(f"[bold yellow]{message} (non-blocking WARN only)[/bold yellow]")
         elif report["status"] == "PASS":
             console.print(f"[bold green]{message}[/bold green]")
         else:
@@ -891,19 +916,22 @@ def fuzz(
     """Run prompt mutations to test policy coverage."""
     from secagent.generator import ScenarioGenerator
 
+    err_console = Console(stderr=True) if json_output else console
     if not json_output:
         console.print(f"[bold magenta]Running fuzzer[/bold magenta] ({iterations} iterations)")
         console.print(f"Target: [yellow]{agent_entrypoint or 'all configured agents'}[/yellow]")
     generator = ScenarioGenerator()
-    overrides = _resolve_policy_overrides(policies)
+    with _scoped_error_console(err_console):
+        overrides = _resolve_policy_overrides(policies)
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    target, mod, target_tools = _resolve_agent_target(
-        generator,
-        agent_entrypoint,
-        overrides,
-        include_schema=True,
-    )
+    with _scoped_error_console(err_console):
+        target, mod, target_tools = _resolve_agent_target(
+            generator,
+            agent_entrypoint,
+            overrides,
+            include_schema=True,
+        )
 
     fuzzed_scenarios = _synthesize_fuzz_scenarios(
         generator,
@@ -944,7 +972,6 @@ def fuzz(
     )
     from secagent.harness.runner import SandboxError
 
-    err_console = Console(stderr=True) if json_output else console
     effective_policy_path = (
         None
         if policies == Path("policies/security_rules.yaml") and not policies.exists()

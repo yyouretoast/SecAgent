@@ -85,17 +85,48 @@ jobs:
         with:
           sarif_file: report.sarif
 
+  core-wheel-packaging:
+    name: Core Wheel Packaging (No LangGraph)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
+
+      - name: Build Wheel & Verify Core-Only Install
+        run: |
+          uv build --wheel
+          uv venv /tmp/secagent-core-venv
+          uv pip install --python /tmp/secagent-core-venv/bin/python dist/*.whl
+          /tmp/secagent-core-venv/bin/python -c "import importlib.util, importlib.resources as r; assert importlib.util.find_spec('langgraph') is None; assert r.files('secagent').joinpath('policies/security_rules.yaml').is_file(); assert r.files('secagent').joinpath('schemas/trace_event.schema.json').is_file(); assert r.files('secagent').joinpath('py.typed').is_file()"
+          /tmp/secagent-core-venv/bin/secagent scan --trace tests/fixtures/sample_trace.json --output-report /tmp/core_report.json --output-markdown /tmp/core_comment.md --quiet
+          set +e
+          /tmp/secagent-core-venv/bin/secagent scan-mcp tests/fixtures/mcp/sample_mcp_manifest.json --output-report /tmp/core_mcp.json --json >/dev/null
+          MCP_CODE=$?
+          set -e
+          test "$MCP_CODE" -eq 1
+
   gate-summary:
     name: OWASP Policy Invariants & Action Gate
     runs-on: ubuntu-latest
-    needs: [security-and-contract-tests]
+    needs: [security-and-contract-tests, core-wheel-packaging]
     if: always()
     steps:
-      - name: Verify All Python Matrix Jobs Passed
+      - name: Verify All Matrix & Packaging Jobs Passed
         env:
           MATRIX_RESULT: ${{ needs.security-and-contract-tests.result }}
+          PACKAGING_RESULT: ${{ needs.core-wheel-packaging.result }}
         run: |
-          if [ "$MATRIX_RESULT" != "success" ]; then
-            echo "::error::Matrix job result was '$MATRIX_RESULT' (expected 'success')"
+          if [ "$MATRIX_RESULT" != "success" ] || [ "$PACKAGING_RESULT" != "success" ]; then
+            echo "::error::Gate failed (matrix='$MATRIX_RESULT', packaging='$PACKAGING_RESULT')"
             exit 1
           fi

@@ -2,8 +2,8 @@
 
 * **RFC ID**: RFC-001
 * **Title**: CI/CD Security Scanner & GitHub Action for Autonomous AI Agents
-* **Status**: ACCEPTED / IN IMPLEMENTATION
-* **Target Delivery**: Late November 2026 (DEPI Agentic AI Track Capstone)
+* **Status**: IMPLEMENTED (v0.1.0)
+* **Target Delivery**: DEPI Agentic AI Track Capstone (Delivered)
 * **Team**: 5 Senior Engineering Students (Part-Time: 4–6 hours/week per student)
 * **Companion Specifications**:
   - [Detailed Technical Implementation Plan](IMPLEMENTATION_PLAN.md)
@@ -153,10 +153,12 @@ Evaluates YAML policies against execution traces deterministically:
 
 ### Subsystem 5: GitHub Action & Developer CLI
 * **Dual-Lifecycle Execution Model**:
-  - `secagent scan` (Every PR): Evaluates target agents against cached/generated scenarios. Runs deterministically in under 2 seconds with zero external LLM API costs.
+  - `secagent scan` (Every PR): Evaluates target agents (or OTLP/SecAgent `--trace` files) against cached/generated scenarios, with optional subprocess isolation (`--isolate --block-network`). Runs deterministically in-process in under 2 seconds with zero external LLM API costs.
+  - `secagent scan-mcp` (Supply-Chain Gate): Audits MCP `tools/list` and `mcpServers` manifests for `ASI04` tool poisoning, Unicode obfuscation, duplicate shadowing, and SHA-256 `--pin-file` rug-pull drift.
   - `secagent generate` (On Tool Change): Invoked locally or in CI when tool signatures mutate to refresh `scenarios/generated/`.
   - `secagent fuzz --execute` (Periodic / Nightly): Runs schema-directed parameter mutations and evaluates traces against the policy engine.
   - `secagent serve --baseline` (Audit UI): Launches the Streamlit trace waterfall dashboard with optional baseline regression diffing.
+  - `SecAgentGuardrail` (Optional Runtime Middleware): Reuses `PolicyEngine` inline around tools in `enforce` or `audit` mode (`reset()` / `session_scope()` for per-turn boundaries; `enforce_outputs=True` for post-execution output checks).
 * **GitHub Action (`action.yml`)**: Composite action running on pull requests with sticky PR comment updates and `$GITHUB_STEP_SUMMARY`.
 * **Exit Codes**:
   - `0`: All security invariants satisfied.

@@ -311,6 +311,13 @@ def _eval_node(
             return _bound_result(left * right)
         if isinstance(node.op, ast.Div):
             return _bound_result(left / right)
+        if not (
+            isinstance(left, (int, float))
+            and not isinstance(left, bool)
+            and isinstance(right, (int, float))
+            and not isinstance(right, bool)
+        ):
+            raise TypeError("String modulo formatting is disallowed in trace_expression")
         return _bound_result(left % right)
     if isinstance(node, ast.Compare):
         left = _unwrap(_eval_node(node.left, env, funcs))

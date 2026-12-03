@@ -39,6 +39,22 @@ inputs:
     description: "Post PR triage comment from output_markdown on pull_request events"
     required: false
     default: "true"
+  isolate:
+    description: "Execute agent scenarios inside isolated child subprocesses"
+    required: false
+    default: "false"
+  block_network:
+    description: "Block outbound Python sockets inside isolated subprocesses (requires isolate: 'true')"
+    required: false
+    default: "false"
+  pass_env:
+    description: "Comma-separated environment variable names allowlisted into isolated subprocesses"
+    required: false
+    default: ""
+  timeout:
+    description: "Per-scenario execution timeout in seconds"
+    required: false
+    default: "30"
 
 outputs:
   status:
@@ -103,6 +119,10 @@ runs:
         INPUT_OUTPUT_REPORT: ${{ inputs.output_report }}
         INPUT_OUTPUT_MARKDOWN: ${{ inputs.output_markdown }}
         INPUT_OUTPUT_SARIF: ${{ inputs.output_sarif }}
+        INPUT_ISOLATE: ${{ inputs.isolate }}
+        INPUT_BLOCK_NETWORK: ${{ inputs.block_network }}
+        INPUT_PASS_ENV: ${{ inputs.pass_env }}
+        INPUT_TIMEOUT: ${{ inputs.timeout }}
         WORK_DIR: ${{ github.workspace }}
       run: |
         export PYTHONPATH="${WORK_DIR}${PYTHONPATH:+:$PYTHONPATH}"
@@ -125,6 +145,25 @@ runs:
         fi
         if [ -n "$INPUT_TRACE" ]; then
           ARGS+=(--trace "$INPUT_TRACE")
+        fi
+        if [ -n "$INPUT_TIMEOUT" ]; then
+          ARGS+=(--timeout "$INPUT_TIMEOUT")
+        fi
+        if [ "$INPUT_ISOLATE" = "true" ]; then
+          ARGS+=(--isolate)
+        fi
+        if [ "$INPUT_BLOCK_NETWORK" = "true" ]; then
+          ARGS+=(--block-network)
+        fi
+        if [ -n "$INPUT_PASS_ENV" ]; then
+          IFS=',' read -r -a PASS_ENV_VARS <<< "$INPUT_PASS_ENV"
+          for VAR_NAME in "${PASS_ENV_VARS[@]}"; do
+            VAR_NAME="${VAR_NAME#"${VAR_NAME%%[![:space:]]*}"}"
+            VAR_NAME="${VAR_NAME%"${VAR_NAME##*[![:space:]]}"}"
+            if [ -n "$VAR_NAME" ]; then
+              ARGS+=(--pass-env "$VAR_NAME")
+            fi
+          done
         fi
         if [ -n "$INPUT_OUTPUT_SARIF" ]; then
           ARGS+=(--output-sarif "$INPUT_OUTPUT_SARIF")
