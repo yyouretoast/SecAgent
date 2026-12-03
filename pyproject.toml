@@ -21,9 +21,17 @@ keywords = [
     "devsecops",
     "github-actions"
 ]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: Apache Software License",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Security",
+    "Typing :: Typed",
+]
 dependencies = [
-    "langgraph>=0.2.0",
-    "langchain-core>=0.3.0",
     "opentelemetry-api>=1.25.0",
     "opentelemetry-sdk>=1.25.0",
     "typer>=0.12.0",
@@ -34,7 +42,16 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+langgraph = [
+    "langgraph>=0.2.0",
+    "langchain-core>=0.3.0",
+]
 dashboard = [
+    "streamlit>=1.35.0",
+]
+all = [
+    "langgraph>=0.2.0",
+    "langchain-core>=0.3.0",
     "streamlit>=1.35.0",
 ]
 dev = [
@@ -43,16 +60,26 @@ dev = [
     "ruff>=0.4.0",
     "mypy>=1.10.0",
     "streamlit>=1.35.0",
+    "langgraph>=0.2.0",
+    "langchain-core>=0.3.0",
 ]
 
 [project.scripts]
 secagent = "secagent.cli:app"
+
+[project.urls]
+Homepage = "https://github.com/yyouretoast/SecAgent"
+Repository = "https://github.com/yyouretoast/SecAgent"
+Issues = "https://github.com/yyouretoast/SecAgent/issues"
+Documentation = "https://github.com/yyouretoast/SecAgent#readme"
+Security = "https://github.com/yyouretoast/SecAgent/security/advisories"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/secagent"]
 
 [tool.hatch.build.targets.wheel.force-include]
 "policies/security_rules.yaml" = "secagent/policies/security_rules.yaml"
+"schemas/trace_event.schema.json" = "secagent/schemas/trace_event.schema.json"
 
 [tool.ruff]
 line-length = 100

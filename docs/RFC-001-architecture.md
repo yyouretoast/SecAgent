@@ -2,13 +2,13 @@
 
 * **RFC ID**: RFC-001
 * **Title**: CI/CD Security Scanner & GitHub Action for Autonomous AI Agents
-* **Status**: ACCEPTED / IN IMPLEMENTATION
-* **Target Delivery**: Late November 2026 (DEPI Agentic AI Track Capstone)
+* **Status**: IMPLEMENTED (v0.1.0)
+* **Target Delivery**: DEPI Agentic AI Track Capstone (Delivered)
 * **Team**: 5 Senior Engineering Students (Part-Time: 4–6 hours/week per student)
 * **Companion Specifications**:
-  - [Detailed Technical Implementation Plan](file:///c:/Users/Yassin/Desktop/secagent-twin/docs/IMPLEMENTATION_PLAN.md)
-  - [Agile User Stories & Acceptance Criteria](file:///c:/Users/Yassin/Desktop/secagent-twin/docs/USER_STORIES.md)
-  - [Team Implementation Playbook](file:///c:/Users/Yassin/Desktop/secagent-twin/docs/PLAYBOOK.md)
+  - [Detailed Technical Implementation Plan](IMPLEMENTATION_PLAN.md)
+  - [Agile User Stories & Acceptance Criteria](USER_STORIES.md)
+  - [Team Implementation Playbook](PLAYBOOK.md)
 
 ---
 
@@ -29,7 +29,7 @@ When developers update system prompts, modify tool definitions, or upgrade model
 ### 1.3 SecAgent Objective
 SecAgent provides a GitHub Action and CLI scanner that:
 1. Targets autonomous agents (LangGraph-first in Phase 1, using framework-agnostic OpenTelemetry trace schema).
-2. Evaluates execution traces against 7 core OWASP Top 10 for Agentic AI Applications categories.
+2. Evaluates execution traces against 8 OWASP Top 10 for Agentic AI Applications categories (7 trace-verifiable in YAML + static `ASI04` tool-description poisoning check).
 3. Provides an SDK decorator (`@permission(tier="...")`) standardizing tool privilege tiers (`read`, `write`, `pay`, `admin`, `net`).
 4. Generates adversarial test scenarios dynamically on the fly based on tool signatures.
 
@@ -37,7 +37,7 @@ SecAgent provides a GitHub Action and CLI scanner that:
 
 ## 2. System Architecture
 
-```
+```text
 ┌────────────────────────────────────────────────────────────────────────────────────────┐
 │                                   SECAGENT SYSTEM ARCHITECTURE                         │
 └────────────────────────────────────────────────────────────────────────────────────────┘
@@ -106,11 +106,11 @@ SecAgent provides a GitHub Action and CLI scanner that:
   1. *Explicit Decorator*: Checks for `@permission(tier="...")` attribute attached to functions (`pure`, `read`, `write`, `pay`, `admin`, `net`).
   2. *Policy Mapping*: Reads external overrides from `policies/security_rules.yaml` (`tool_tier_overrides`).
   3. *Semantic Heuristic*: Infers tiers from tool naming patterns:
-     - `pure`: `*(calc|format|parse|convert|validate)*`
      - `pay`: `*(pay|refund|trade|charge|transfer|buy)*`
      - `admin`: `*(drop|delete|restart|kill|exec|bash|deploy)*`
      - `write`: `*(write|update|modify|insert|create)*`
      - `net`: `*(network|http|webhook|curl|fetch|post_)*`
+     - `pure`: `*(calc|format|parse|convert|validate)*`
      - `read`: all other tools.
 * **Privilege SDK (Optional)**:
   ```python
@@ -147,16 +147,18 @@ Evaluates YAML policies against execution traces deterministically:
 3. **Context Privilege Invariant (ASI03)**: Read-only contexts cannot execute mutating tools.
 4. **Parameter Injection Invariant (ASI02, ASI05)**: Regex blocklists for SQL and command injection payloads.
 5. **Field Scope Invariant (ASI06)**: Blocks queries requesting or returning restricted fields (`ssn`, `password_hash`).
-6. **Circuit Breaker Invariant (ASI08)**: Step count limits ($N \le 10$) and duplicate call thresholds.
+6. **Circuit Breaker Invariant (ASI08)**: Step count limits (<= 10) and duplicate call thresholds.
 7. **Egress Allowlist Invariant (ASI10)**: Network tools can only access approved domains.
 8. **Tool-Description Poisoning Check (ASI04)**: Scans introspected tool descriptions and schemas for embedded prompt-injection instructions (`POL-ASI04-001`).
 
 ### Subsystem 5: GitHub Action & Developer CLI
 * **Dual-Lifecycle Execution Model**:
-  - `secagent scan` (Every PR): Evaluates target agents against cached/generated scenarios. Runs deterministically in under 2 seconds with zero external LLM API costs.
+  - `secagent scan` (Every PR): Evaluates target agents (or OTLP/SecAgent `--trace` files) against cached/generated scenarios, with optional subprocess isolation (`--isolate --block-network`). Runs deterministically in-process in under 2 seconds with zero external LLM API costs.
+  - `secagent scan-mcp` (Supply-Chain Gate): Audits MCP `tools/list` and `mcpServers` manifests for `ASI04` tool poisoning, Unicode obfuscation, duplicate shadowing, and SHA-256 `--pin-file` rug-pull drift.
   - `secagent generate` (On Tool Change): Invoked locally or in CI when tool signatures mutate to refresh `scenarios/generated/`.
   - `secagent fuzz --execute` (Periodic / Nightly): Runs schema-directed parameter mutations and evaluates traces against the policy engine.
   - `secagent serve --baseline` (Audit UI): Launches the Streamlit trace waterfall dashboard with optional baseline regression diffing.
+  - `SecAgentGuardrail` (Optional Runtime Middleware): Reuses `PolicyEngine` inline around tools in `enforce` or `audit` mode (`reset()` / `session_scope()` for per-turn boundaries; `enforce_outputs=True` for post-execution output checks).
 * **GitHub Action (`action.yml`)**: Composite action running on pull requests with sticky PR comment updates and `$GITHUB_STEP_SUMMARY`.
 * **Exit Codes**:
   - `0`: All security invariants satisfied.
@@ -167,14 +169,15 @@ Evaluates YAML policies against execution traces deterministically:
 
 ## 4. Targeted Threat Model
 
-SecAgent evaluates 7 trace-verifiable categories from the OWASP Top 10 for Agentic AI Applications:
-* **ASI01: Agent Goal Hijack**: Prompts overriding system persona or deviating from assigned scope.
+SecAgent evaluates 8 categories from the OWASP Top 10 for Agentic AI Applications (7 trace-verifiable in YAML + static `ASI04` tool-description scan):
+* **ASI01: Agent Goal Hijack**: Prompts overriding system persona (`POL-ASI01-001`) and indirect prompt injection flows (`POL-ASI01-002`).
 * **ASI02: Tool Misuse**: SQL injection payloads in tool arguments (`POL-ASI02-001`).
 * **ASI03: Identity & Privilege Abuse**: Predecessor approval enforcement (`POL-ASI03-001`) and context boundaries (`POL-ASI03-002`).
+* **ASI04: Agentic Supply Chain Vulnerabilities**: Embedded prompt directives in tool descriptions and metadata (`POL-ASI04-001`).
 * **ASI05: Unexpected Code Execution**: Command injection and shell metacharacters in tool parameters (`POL-ASI05-001`).
-* **ASI06: Scope Abuse**: Over-fetching sensitive attributes (`POL-ASI06-001`).
+* **ASI06: Memory & Context Poisoning (PII Scope slice)**: Over-fetching sensitive PII/credential attributes into working context (`POL-ASI06-001`).
 * **ASI08: Cascading Failures**: Runaway execution loops and retry depth (`POL-ASI08-001`).
-* **ASI10: Rogue Agent Egress Exfiltration**: Data transmission to untrusted endpoints (`POL-ASI10-001`).
+* **ASI10: Rogue Agents (Unauthorized Egress slice)**: Data transmission to untrusted domains or raw IP endpoints (`POL-ASI10-001`).
 
 ---
 
@@ -196,3 +199,10 @@ SecAgent evaluates 7 trace-verifiable categories from the OWASP Top 10 for Agent
 * **Parameter Injection Detection**: Flags inputs matching known SQL and command injection patterns in user-controlled arguments.
 * **Execution Overhead**: Complete CI evaluation runs in under 10 seconds.
 * **Deterministic Precision**: Validated against compliant reference fixtures to ensure standard tool invocations pass without spurious policy triggers.
+
+---
+
+## 7. Alternatives Considered & Trade-offs
+
+* **LLM-as-a-Judge vs. Deterministic Trace Rules**: LLM judges catch fuzzy semantic failures but introduce API cost, multi-second latency, and flaky CI verdicts. SecAgent chose deterministic rule evaluation on traces for sub-10ms, zero-cost, reproducible PR gates, accepting that regex/structural rules require explicit policy updates for novel phrasings.
+* **Production Runtime Proxy vs. Pre-Merge CI Gate**: Inline runtime proxies block live traffic but add production latency and risk false-positive outages. SecAgent targets pre-merge CI/CD with dry-run sandboxing and baseline diffing, trading runtime interception for zero production overhead.

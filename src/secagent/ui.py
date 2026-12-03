@@ -54,13 +54,15 @@ def _workspace_status() -> list[tuple[str, str]]:
     if report_path.is_file():
         try:
             data = json.loads(report_path.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                return rows
             status = str(data.get("status") or "UNKNOWN")
             violations = int(data.get("violations_detected") or len(data.get("violations") or []))
             color = "green" if status == "PASS" else ("red" if status == "FAIL" else "yellow")
             rows.append(
                 (
                     "Last Scan",
-                    f"[cyan]{report_path}[/] ([{color}]{status}[/] · {violations} violations)",
+                    f"[cyan]{report_path}[/] ([{color}]{escape(status)}[/] · {violations} violations)",
                 )
             )
         except (OSError, ValueError, TypeError):
@@ -82,6 +84,7 @@ def render_welcome_banner(console: Console, version: str) -> None:
 
     status_table.add_row("", "")
     status_table.add_row("[bold]scan[/]", "Run deterministic OWASP security gate")
+    status_table.add_row("[bold]scan-mcp[/]", "Audit MCP tool manifests & rug-pull pins")
     status_table.add_row("[bold]generate[/]", "Synthesize & cache adversarial test scenarios")
     status_table.add_row("[bold]fuzz[/]", "Mutate tool inputs and test policy boundaries")
     status_table.add_row("[bold]serve[/]", "Open interactive trace waterfall dashboard")
@@ -252,17 +255,21 @@ def render_summary_card(
     spans: int,
     violations: int,
     report_path: Path,
-    markdown_path: Path,
+    markdown_path: Path | None = None,
     sarif_path: Path | None = None,
     elapsed_ms: float | None = None,
     violation_list: Sequence[dict[str, Any]] | None = None,
+    coverage: dict[str, Any] | None = None,
 ) -> None:
     """Render the final verdict summary card with next-step instructions."""
     border = "green" if status == "PASS" else ("red" if status == "FAIL" else "yellow")
     verdict_style = f"bold {border}"
-    artifacts = f"{report_path} · {markdown_path}"
+    artifact_parts = [str(report_path)]
+    if markdown_path is not None and markdown_path != report_path:
+        artifact_parts.append(str(markdown_path))
     if sarif_path is not None:
-        artifacts += f" · {sarif_path}"
+        artifact_parts.append(str(sarif_path))
+    artifacts = " · ".join(artifact_parts)
 
     timing = f" · {elapsed_ms:.1f} ms" if elapsed_ms is not None else ""
     grid = Table.grid(padding=(0, 2))
@@ -272,6 +279,18 @@ def render_summary_card(
         "Verdict",
         f"[{verdict_style}]{escape(status)}[/]  [dim]Scenarios: {scenarios} · Spans: {spans} · Violations: {violations}{timing}[/]",
     )
+    if isinstance(coverage, dict) and coverage.get("total_traces"):
+        rate_pct = int(round(float(coverage.get("tool_invocation_rate", 0.0)) * 100))
+        cov_text = (
+            f"{coverage.get('scenarios_with_tool_calls', 0)}/{coverage.get('total_traces', 0)} "
+            f"scenarios invoked tools ({rate_pct}%)"
+        )
+        util_rate = coverage.get("utility_pass_rate")
+        if util_rate is not None:
+            cov_text += f" · Utility pass: {int(round(float(util_rate) * 100))}%"
+        if coverage.get("low_coverage_warning"):
+            cov_text = f"[bold yellow]LOW COVERAGE:[/] {cov_text}"
+        grid.add_row("Coverage", cov_text)
     grid.add_row("Artifacts", f"[cyan]{escape(artifacts)}[/]")
     grid.add_row("Next", f"[cyan]secagent serve --report {escape(str(report_path))}[/]")
 

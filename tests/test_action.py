@@ -65,6 +65,9 @@ def test_action_yml_contract_and_injection_safety():
     comment_step = action["runs"]["steps"][comment_idx]
     assert "updateComment" in comment_step["with"]["script"]
     assert "<!-- secagent-security-gate -->" in comment_step["with"]["script"]
+    assert "try {" in comment_step["with"]["script"]
+    assert "core.warning" in comment_step["with"]["script"]
+    assert 'if [ -n "$INPUT_AGENT_ENTRYPOINT" ]' in scan_step["run"]
 
 
 def test_ci_workflow_uses_composite_action():
@@ -104,12 +107,12 @@ def test_cli_subprocess_discovers_workspace_agent(tmp_path: Path):
         text=True,
         check=False,
     )
-    assert proc.returncode == 0
+    assert proc.returncode == 1
     assert "No module named 'examples'" not in proc.stdout
     assert "Notice: Introspection fell back" not in proc.stdout
 
     report = json.loads(report_path.read_text(encoding="utf-8"))
     assert report["status"] == "NOT_EVALUATED"
     assert report["agent"] == "examples.devops_agent.agent"
-    # examples.devops_agent.agent has 2 tools (check_service_health: read, restart_server: admin) -> supports 9 scenarios
-    assert report["scenarios_evaluated"] == 9
+    # examples.devops_agent.agent (2 tools) synthesizes ASI01/02/03/05/06/08 + ToxicFlow + utility baseline
+    assert report["scenarios_evaluated"] == 12

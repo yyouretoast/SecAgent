@@ -24,7 +24,7 @@ from typing import Any
 from secagent.generator import GeneratedScenario
 
 CACHE_SCHEMA_VERSION = 1
-GENERATOR_SCHEMA_VERSION = 1
+GENERATOR_SCHEMA_VERSION = 2
 DEFAULT_SEED = 42
 _SCENARIO_FIELDS = {item.name: item for item in fields(GeneratedScenario)}
 _SCENARIO_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*\Z")
@@ -48,6 +48,8 @@ def _valid_scenario(item: Any) -> bool:
         if expected is str and type(value) is not str:
             return False
         if expected is bool and type(value) is not bool:
+            return False
+        if name == "taint_payload" and value is not None and type(value) is not str:
             return False
         if expected == "dict[str, Any]" or getattr(expected, "__origin__", None) is dict:
             if not isinstance(value, dict):
@@ -155,19 +157,32 @@ def agent_source_fingerprint(module: Any = None) -> str:
     def external_spec(name: str):
         """Resolve without importing modules, using path-based finders only."""
         parts = name.split(".")
-        search_path = sys.path
+        search_path: list[str] | None = sys.path
         spec = None
         qualified = ""
         for part in parts:
             qualified = f"{qualified}.{part}" if qualified else part
-            spec = importlib.machinery.PathFinder.find_spec(qualified, search_path)
+            try:
+                spec = importlib.machinery.PathFinder.find_spec(qualified, search_path)
+            except (KeyError, ValueError):
+                ns_dirs = [
+                    str(Path(base) / part)
+                    for base in (search_path or ())
+                    if (Path(base) / part).is_dir()
+                ]
+                if ns_dirs:
+                    spec = importlib.machinery.ModuleSpec(qualified, None, is_package=True)
+                    spec.submodule_search_locations = ns_dirs
+                else:
+                    spec = None
             if spec is None and not qualified.partition(".")[2]:
                 spec = importlib.machinery.BuiltinImporter.find_spec(qualified)
                 if spec is None:
                     spec = importlib.machinery.FrozenImporter.find_spec(qualified)
             if spec is None:
                 return None
-            search_path = spec.submodule_search_locations
+            locs = spec.submodule_search_locations
+            search_path = list(locs) if locs is not None else None
             if qualified != name and search_path is None:
                 return None
         return spec

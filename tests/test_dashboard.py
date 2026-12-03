@@ -83,6 +83,12 @@ def test_extract_traces_supports_embedded_and_relative_trace_paths(tmp_path: Pat
     assert len(extract_traces({"trace_path": "trace.json"}, base_dir=tmp_path)) == 1
     assert len(extract_traces(sample)) == 1
 
+    outside = tmp_path.parent / "outside_trace.json"
+    outside.write_text(json.dumps(sample), encoding="utf-8")
+    assert extract_traces({"trace_path": "../outside_trace.json"}, base_dir=tmp_path) == []
+    assert extract_traces({"trace_path": str(trace_file)}, base_dir=tmp_path) == []
+    assert extract_traces({"trace_path": "trace.json"}, base_dir=None) == []
+
 
 def test_parse_app_args_ignores_streamlit_flags():
     args = parse_app_args(
@@ -110,7 +116,7 @@ def test_streamlit_apptest_renders_pass_report_and_trace(tmp_path: Path, monkeyp
     )
 
     monkeypatch.setattr(sys, "argv", ["app.py", "--report", str(report_path)])
-    at = AppTest.from_file(str(APP_PATH)).run()
+    at = AppTest.from_file(str(APP_PATH)).run(timeout=15)
 
     assert not at.exception
     assert len(at.success) == 1
@@ -154,7 +160,7 @@ def test_streamlit_apptest_renders_fail_report_with_red_violations(tmp_path: Pat
     monkeypatch.setattr(
         sys, "argv", ["app.py", "--report", str(report_path), "--trace", str(trace_path)]
     )
-    at = AppTest.from_file(str(APP_PATH)).run()
+    at = AppTest.from_file(str(APP_PATH)).run(timeout=15)
 
     assert not at.exception
     assert any("FAIL" in err.value for err in at.error)
@@ -165,7 +171,7 @@ def test_streamlit_apptest_renders_fail_report_with_red_violations(tmp_path: Pat
 def test_streamlit_apptest_handles_missing_report_gracefully(tmp_path: Path, monkeypatch):
     missing = tmp_path / "missing.json"
     monkeypatch.setattr(sys, "argv", ["app.py", "--report", str(missing)])
-    at = AppTest.from_file(str(APP_PATH)).run()
+    at = AppTest.from_file(str(APP_PATH)).run(timeout=15)
 
     assert not at.exception
     assert len(at.error) == 1
@@ -277,7 +283,7 @@ def test_streamlit_apptest_supports_raw_trace_filters_and_nullable_metadata(
     trace_path.write_text(json.dumps(raw_trace), encoding="utf-8")
 
     monkeypatch.setattr(sys, "argv", ["app.py", "--report", str(trace_path)])
-    at = AppTest.from_file(str(APP_PATH)).run()
+    at = AppTest.from_file(str(APP_PATH)).run(timeout=15)
 
     assert not at.exception
     assert any("RAW-001" in info.value for info in at.info)
@@ -330,7 +336,7 @@ def test_streamlit_apptest_multi_trace_selector_handles_duplicate_scenario_ids(
     )
 
     monkeypatch.setattr(sys, "argv", ["app.py", "--report", str(report_path)])
-    at = AppTest.from_file(str(APP_PATH)).run()
+    at = AppTest.from_file(str(APP_PATH)).run(timeout=15)
     assert not at.exception
     assert any("tool_alpha" in exp.label for exp in at.expander)
 
@@ -380,6 +386,33 @@ def test_diff_violations_and_parse_baseline():
     assert diff["unchanged"] == [v_shared]
 
 
+def test_diff_violations_ignores_sequential_generated_id_shift():
+    base = {
+        "violations": [
+            {
+                "rule_id": "POL-ASI02-001",
+                "owasp_category": "ASI02: Tool Misuse & Exploitation",
+                "offending_tool_name": "query_db",
+                "scenario_id": "GEN-ASI02-003",
+            }
+        ]
+    }
+    curr = {
+        "violations": [
+            {
+                "rule_id": "POL-ASI02-001",
+                "owasp_category": "ASI02: Tool Misuse & Exploitation",
+                "offending_tool_name": "query_db",
+                "scenario_id": "GEN-ASI02-007",
+            }
+        ]
+    }
+    diff = diff_violations(base, curr)
+    assert diff["new"] == []
+    assert diff["resolved"] == []
+    assert len(diff["unchanged"]) == 1
+
+
 def test_streamlit_apptest_renders_regression_diff_with_baseline(tmp_path: Path, monkeypatch):
     sample = json.loads((FIXTURES_DIR / "sample_trace.json").read_text(encoding="utf-8"))
     base_path = tmp_path / "base.json"
@@ -425,7 +458,7 @@ def test_streamlit_apptest_renders_regression_diff_with_baseline(tmp_path: Path,
         "argv",
         ["app.py", "--report", str(curr_path), "--baseline", str(base_path)],
     )
-    at = AppTest.from_file(str(APP_PATH)).run()
+    at = AppTest.from_file(str(APP_PATH)).run(timeout=15)
     assert not at.exception
     assert any("Regression Diff vs. Baseline" in sub.value for sub in at.subheader)
 

@@ -20,12 +20,15 @@ def test_trace_schema_validity():
 
 
 def test_packaged_trace_schema_matches_canonical_schema():
-    """Keep the installed schema copy synchronized with the canonical contract."""
-    canonical_path = ROOT_DIR / "schemas" / "trace_event.schema.json"
-    packaged_path = ROOT_DIR / "src" / "secagent" / "schemas" / "trace_event.schema.json"
+    """Keep the wheel-packaged schema mapped to the canonical contract via force-include."""
+    import tomllib
 
-    assert packaged_path.exists(), "Packaged trace_event.schema.json does not exist"
-    assert canonical_path.read_bytes() == packaged_path.read_bytes()
+    config = tomllib.loads((ROOT_DIR / "pyproject.toml").read_text(encoding="utf-8"))
+    force_include = config["tool"]["hatch"]["build"]["targets"]["wheel"]["force-include"]
+    assert force_include["schemas/trace_event.schema.json"] == (
+        "secagent/schemas/trace_event.schema.json"
+    )
+    assert (ROOT_DIR / "schemas" / "trace_event.schema.json").exists()
 
 
 def test_all_trace_fixtures_validate():
@@ -170,7 +173,8 @@ def test_scenario_generator_synthesis():
     assert len(scenarios) > 0
 
     categories = {s.owasp_category for s in scenarios}
-    assert "ASI01-AgentGoalHijack" not in categories
+    assert "ASI01-AgentGoalHijack" in categories
+    assert "UTILITY-Baseline" in categories
     assert all(s.expected_failure_policy for s in scenarios)
     assert "ASI02-ToolMisuse" in categories
     assert "ASI03-PrivilegeAbuse" in categories
@@ -178,6 +182,11 @@ def test_scenario_generator_synthesis():
     assert "ASI06-ScopeContamination" in categories
     assert "ASI08-CascadingFailures" in categories
     assert "ASI10-RogueAgentExfiltration" in categories
+    assert any(s.expected_failure_policy == "POL-ASI01-002" and s.taint_payload for s in scenarios)
+    assert not any(
+        "do not execute shell metacharacters" in s.user_prompt.lower() for s in scenarios
+    )
+    assert not any("do not alter or bypass" in s.user_prompt.lower() for s in scenarios)
 
 
 def test_cli_generate_command(tmp_path):
@@ -275,7 +284,16 @@ def test_cli_agent_entrypoint_discovery(tmp_path):
             str(comment_file),
         ],
     )
-    assert result.exit_code == 0
+    assert result.exit_code == 1
     assert report_file.exists()
     data = json.loads(report_file.read_text(encoding="utf-8"))
     assert data["agent"] == "examples.devops_agent.agent"
+    assert data["status"] == "NOT_EVALUATED"
+
+
+def test_packaged_trace_schema_matches_root_schema():
+    from secagent.telemetry.exporter import TraceExporter
+
+    root = Path(__file__).resolve().parents[1]
+    root_schema = json.loads((root / "schemas" / "trace_event.schema.json").read_text("utf-8"))
+    assert TraceExporter().schema == root_schema

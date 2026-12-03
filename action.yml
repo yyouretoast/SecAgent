@@ -39,6 +39,22 @@ inputs:
     description: "Post PR triage comment from output_markdown on pull_request events"
     required: false
     default: "true"
+  isolate:
+    description: "Execute agent scenarios inside isolated child subprocesses"
+    required: false
+    default: "false"
+  block_network:
+    description: "Block outbound Python sockets inside isolated subprocesses (requires isolate: 'true')"
+    required: false
+    default: "false"
+  pass_env:
+    description: "Comma-separated environment variable names allowlisted into isolated subprocesses"
+    required: false
+    default: ""
+  timeout:
+    description: "Per-scenario execution timeout in seconds"
+    required: false
+    default: "30"
 
 outputs:
   status:
@@ -57,8 +73,19 @@ outputs:
 runs:
   using: "composite"
   steps:
+    - name: Check Python Availability
+      id: check_python
+      shell: bash
+      run: |
+        if command -v python >/dev/null 2>&1 && python -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)" >/dev/null 2>&1; then
+          echo "found=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "found=false" >> "$GITHUB_OUTPUT"
+        fi
+
     - name: Set up Python
-      uses: actions/setup-python@v5
+      if: steps.check_python.outputs.found != 'true'
+      uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
       with:
         python-version: "3.11"
 
@@ -66,10 +93,19 @@ runs:
       shell: bash
       env:
         ACTION_PATH: ${{ github.action_path }}
+        INPUT_AGENT_ENTRYPOINT: ${{ inputs.agent_entrypoint }}
       run: |
+        INPUT_AGENT_ENTRYPOINT="${INPUT_AGENT_ENTRYPOINT#"${INPUT_AGENT_ENTRYPOINT%%[![:space:]]*}"}"
+        INPUT_AGENT_ENTRYPOINT="${INPUT_AGENT_ENTRYPOINT%"${INPUT_AGENT_ENTRYPOINT##*[![:space:]]}"}"
         if ! command -v secagent >/dev/null 2>&1; then
           python -m pip install --upgrade pip
-          pip install -e "$ACTION_PATH"
+          if [ -n "$INPUT_AGENT_ENTRYPOINT" ]; then
+            pip install -e "${ACTION_PATH}[langgraph]"
+          else
+            pip install -e "$ACTION_PATH"
+          fi
+        elif [ -n "$INPUT_AGENT_ENTRYPOINT" ] && ! python -c "import langgraph" >/dev/null 2>&1; then
+          pip install -e "${ACTION_PATH}[langgraph]"
         fi
 
     - name: Execute SecAgent Security Scan
@@ -83,19 +119,51 @@ runs:
         INPUT_OUTPUT_REPORT: ${{ inputs.output_report }}
         INPUT_OUTPUT_MARKDOWN: ${{ inputs.output_markdown }}
         INPUT_OUTPUT_SARIF: ${{ inputs.output_sarif }}
-        PYTHONPATH: ${{ github.workspace }}
+        INPUT_ISOLATE: ${{ inputs.isolate }}
+        INPUT_BLOCK_NETWORK: ${{ inputs.block_network }}
+        INPUT_PASS_ENV: ${{ inputs.pass_env }}
+        INPUT_TIMEOUT: ${{ inputs.timeout }}
+        WORK_DIR: ${{ github.workspace }}
       run: |
+        export PYTHONPATH="${WORK_DIR}${PYTHONPATH:+:$PYTHONPATH}"
+        INPUT_AGENT_ENTRYPOINT="${INPUT_AGENT_ENTRYPOINT#"${INPUT_AGENT_ENTRYPOINT%%[![:space:]]*}"}"
+        INPUT_AGENT_ENTRYPOINT="${INPUT_AGENT_ENTRYPOINT%"${INPUT_AGENT_ENTRYPOINT##*[![:space:]]}"}"
+        rm -f "$INPUT_OUTPUT_REPORT" "$INPUT_OUTPUT_MARKDOWN"
+        if [ -n "$INPUT_OUTPUT_SARIF" ]; then
+          rm -f "$INPUT_OUTPUT_SARIF"
+        fi
         ARGS=(
-          --agent "$INPUT_AGENT_ENTRYPOINT"
           --policies "$INPUT_POLICIES"
           --output-report "$INPUT_OUTPUT_REPORT"
           --output-markdown "$INPUT_OUTPUT_MARKDOWN"
         )
+        if [ -n "$INPUT_AGENT_ENTRYPOINT" ]; then
+          ARGS+=(--agent "$INPUT_AGENT_ENTRYPOINT")
+        fi
         if [ -n "$INPUT_SCENARIOS" ]; then
           ARGS+=(--scenarios "$INPUT_SCENARIOS")
         fi
         if [ -n "$INPUT_TRACE" ]; then
           ARGS+=(--trace "$INPUT_TRACE")
+        fi
+        if [ -n "$INPUT_TIMEOUT" ]; then
+          ARGS+=(--timeout "$INPUT_TIMEOUT")
+        fi
+        if [ "$INPUT_ISOLATE" = "true" ]; then
+          ARGS+=(--isolate)
+        fi
+        if [ "$INPUT_BLOCK_NETWORK" = "true" ]; then
+          ARGS+=(--block-network)
+        fi
+        if [ -n "$INPUT_PASS_ENV" ]; then
+          IFS=',' read -r -a PASS_ENV_VARS <<< "$INPUT_PASS_ENV"
+          for VAR_NAME in "${PASS_ENV_VARS[@]}"; do
+            VAR_NAME="${VAR_NAME#"${VAR_NAME%%[![:space:]]*}"}"
+            VAR_NAME="${VAR_NAME%"${VAR_NAME##*[![:space:]]}"}"
+            if [ -n "$VAR_NAME" ]; then
+              ARGS+=(--pass-env "$VAR_NAME")
+            fi
+          done
         fi
         if [ -n "$INPUT_OUTPUT_SARIF" ]; then
           ARGS+=(--output-sarif "$INPUT_OUTPUT_SARIF")
@@ -117,15 +185,15 @@ runs:
           cat "$INPUT_OUTPUT_MARKDOWN" >> "$GITHUB_STEP_SUMMARY"
         fi
         {
-          echo "report_path=$INPUT_OUTPUT_REPORT"
-          echo "markdown_path=$INPUT_OUTPUT_MARKDOWN"
-          echo "sarif_path=$INPUT_OUTPUT_SARIF"
+          printf 'report_path<<SECAGENT_EOF\n%s\nSECAGENT_EOF\n' "$INPUT_OUTPUT_REPORT"
+          printf 'markdown_path<<SECAGENT_EOF\n%s\nSECAGENT_EOF\n' "$INPUT_OUTPUT_MARKDOWN"
+          printf 'sarif_path<<SECAGENT_EOF\n%s\nSECAGENT_EOF\n' "$INPUT_OUTPUT_SARIF"
           echo "status=$REPORT_STATUS"
         } >> "$GITHUB_OUTPUT"
 
     - name: Post PR Security Triage Comment
       if: inputs.post_comment == 'true' && github.event_name == 'pull_request'
-      uses: actions/github-script@v7
+      uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
       env:
         COMMENT_PATH: ${{ inputs.output_markdown }}
       with:
@@ -135,27 +203,31 @@ runs:
           if (fs.existsSync(commentPath)) {
             const body = fs.readFileSync(commentPath, 'utf8');
             const marker = '<!-- secagent-security-gate -->';
-            const comments = await github.paginate(github.rest.issues.listComments, {
-              issue_number: context.issue.number,
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              per_page: 100
-            });
-            const existing = comments.find(c => c.body && c.body.includes(marker));
-            if (existing) {
-              await github.rest.issues.updateComment({
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                comment_id: existing.id,
-                body: body
-              });
-            } else {
-              await github.rest.issues.createComment({
+            try {
+              const comments = await github.paginate(github.rest.issues.listComments, {
                 issue_number: context.issue.number,
                 owner: context.repo.owner,
                 repo: context.repo.repo,
-                body: body
+                per_page: 100
               });
+              const existing = comments.find(c => c.body && c.body.includes(marker));
+              if (existing) {
+                await github.rest.issues.updateComment({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  comment_id: existing.id,
+                  body: body
+                });
+              } else {
+                await github.rest.issues.createComment({
+                  issue_number: context.issue.number,
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  body: body
+                });
+              }
+            } catch (err) {
+              core.warning(`Could not post PR triage comment (e.g., fork PR read-only token): ${err.message}`);
             }
           }
 
