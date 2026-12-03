@@ -18,23 +18,51 @@ class PIIRedactor:
     TOKEN_PATTERN = re.compile(
         r"(?<![A-Za-z0-9_])(?:"
         r"sk-[A-Za-z0-9_\-]{20,}|"
+        r"sk_(?:live|test)_[A-Za-z0-9]{16,}|"
         r"gh[pousr]_[A-Za-z0-9]{20,}|"
         r"github_pat_[A-Za-z0-9_]{20,}|"
+        r"glpat-[A-Za-z0-9_\-]{20,}|"
+        r"hf_[A-Za-z0-9]{20,}|"
         r"(?:AKIA|ASIA)[0-9A-Z]{16}|"
         r"AIza[0-9A-Za-z_\-]{35}|"
         r"xox[baprs]-[0-9A-Za-z\-]{10,}|"
         r"eyJ[A-Za-z0-9_\-]{4,}\.eyJ[A-Za-z0-9_\-]{4,}\.[A-Za-z0-9_\-]{8,}|"
-        r"(?i:Bearer)\s+[A-Za-z0-9_\-\.+=/]{20,}"
+        r"(?i:Bearer)\s+[A-Za-z0-9_\-\.+=/]{20,}|"
+        r"(?i:Basic)\s+[A-Za-z0-9+/=]{16,}"
         r")(?![A-Za-z0-9_])"
     )
     URI_CREDENTIAL_PATTERN = re.compile(r"\b([a-zA-Z][a-zA-Z0-9+.-]*://[^/\s:@]+):([^/\s@]+)@")
     CARD_PATTERN = re.compile(r"\b(?:\d[ -]?){12,15}\d\b")
 
     @classmethod
+    def _matches_card_iin(cls, digit_str: str) -> bool:
+        """Require a standard payment-card IIN/BIN prefix and length so timestamps are preserved."""
+        length = len(digit_str)
+        if digit_str.startswith("4") and length in (13, 16):
+            return True
+        if length == 15 and digit_str.startswith(("34", "37")):
+            return True
+        if length == 16:
+            p2 = int(digit_str[:2])
+            p4 = int(digit_str[:4])
+            if 51 <= p2 <= 55 or 2221 <= p4 <= 2720:
+                return True
+            if digit_str.startswith(("6011", "65")) or 644 <= int(digit_str[:3]) <= 649:
+                return True
+            if 3528 <= p4 <= 3589:
+                return True
+        if length == 14 and (
+            digit_str.startswith(("36", "38")) or 300 <= int(digit_str[:3]) <= 305
+        ):
+            return True
+        return False
+
+    @classmethod
     def _validate_luhn(cls, card_str: str) -> bool:
-        digits = [int(char) for char in card_str if char.isdigit()]
-        if len(digits) not in (13, 14, 15, 16):
+        digit_str = "".join(char for char in card_str if char.isdigit())
+        if len(digit_str) not in (13, 14, 15, 16) or not cls._matches_card_iin(digit_str):
             return False
+        digits = [int(char) for char in digit_str]
         checksum = 0
         for index, digit in enumerate(reversed(digits)):
             if index % 2:

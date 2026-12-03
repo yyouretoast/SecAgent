@@ -12,7 +12,7 @@
 | **Epic 3:** Dynamic Scenario Generator & Fuzzer | Student 2 | US-3.1 – US-3.3 | 16 | ✅ Verified | [`test_generator_fuzzer.py`](../tests/test_generator_fuzzer.py), [`test_generator_cache.py`](../tests/test_generator_cache.py) |
 | **Epic 4:** Invariant Policy Verification Engine | Student 4 | US-4.1 – US-4.8 | 32 | ✅ Verified | [`test_engine_loader.py`](../tests/test_engine_loader.py), `test_us4_2`–`test_us4_8` |
 | **Epic 5:** CLI, GitHub Action & Dashboard | Student 5 | US-5.1 – US-5.5 | 24 | ✅ Verified | [`test_cli_scan_telemetry.py`](../tests/test_cli_scan_telemetry.py), [`test_action.py`](../tests/test_action.py), [`test_dashboard.py`](../tests/test_dashboard.py) |
-| **Total Core Scope** | **5 Engineers** | **25 Stories** | **116** | **✅ Delivered** | **465 tests passing** |
+| **Total Core Scope** | **5 Engineers** | **25 Stories** | **116** | **✅ Delivered** | **482 tests passing** |
 | **Post-Baseline Extensions** | Team | EXT-1 – EXT-4 | — | ✅ Verified | [`test_otlp_and_genai.py`](../tests/test_otlp_and_genai.py), [`test_mcp_scanner.py`](../tests/test_mcp_scanner.py), [`test_engine_hardening.py`](../tests/test_engine_hardening.py), [`test_pr8_isolation_middleware_benchmark.py`](../tests/test_pr8_isolation_middleware_benchmark.py) |
 
 ---

@@ -50,7 +50,7 @@ def _json_value(value: Any) -> Any:
 
 def _input_parameters(value: Any) -> dict[str, Any]:
     if isinstance(value, dict):
-        return _json_safe(value)
+        return {str(k): _json_safe(v) for k, v in value.items()}
     if isinstance(value, str):
         try:
             parsed = json.loads(value)
@@ -89,7 +89,7 @@ def _model_name(serialized: Any, kwargs: dict[str, Any]) -> str:
 
 def _model_input(value: Any, field_name: str) -> dict[str, Any]:
     if isinstance(value, dict):
-        return _json_safe(value)
+        return {str(k): _json_safe(v) for k, v in value.items()}
     return {field_name: _json_value(value)}
 
 

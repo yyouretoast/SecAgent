@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "secagent"
-version = "0.1.0"
+version = "0.1.1"
 description = "Automated OWASP Security Scanner & GitHub Action for Autonomous AI Agents"
 readme = "README.md"
 requires-python = ">=3.11"

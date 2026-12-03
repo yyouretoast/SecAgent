@@ -275,7 +275,8 @@ class PolicyDefinition(BaseModel):
     def validate_condition_shape(self) -> PolicyDefinition:
         if self.id.startswith("POL-ASI"):
             id_category = self.id.split("-", maxsplit=2)[1] if self.id.count("-") >= 2 else ""
-            declared_category = self.owasp_category.split(":", maxsplit=1)[0].strip()
+            raw_cat = self.owasp_category.split(":", maxsplit=1)[0].strip()
+            declared_category = raw_cat.split("-", maxsplit=1)[0].strip()
             if declared_category != id_category:
                 raise ValueError(
                     f"Policy {self.id} owasp_category {declared_category!r} does not match "

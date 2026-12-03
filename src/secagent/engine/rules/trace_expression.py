@@ -209,6 +209,24 @@ def _validate_ast(tree: ast.AST, allowed_vars: frozenset[str] | None = None) -> 
                     raise ValueError(
                         f"Call to non-whitelisted function in trace_expression: '{node.func.id}'"
                     )
+                if node.func.id == "matches":
+                    pattern_node: ast.AST | None = None
+                    if len(node.args) >= 2:
+                        pattern_node = node.args[1]
+                    else:
+                        for kw in node.keywords:
+                            if kw.arg == "pattern":
+                                pattern_node = kw.value
+                                break
+                    if isinstance(pattern_node, ast.Constant) and isinstance(
+                        pattern_node.value, str
+                    ):
+                        try:
+                            re.compile(pattern_node.value)
+                        except re.error as exc:
+                            raise ValueError(
+                                f"Invalid regex in trace_expression matches(): {exc}"
+                            ) from exc
             elif isinstance(node.func, ast.Attribute):
                 if node.func.attr not in _SAFE_METHODS:
                     raise ValueError(
@@ -430,11 +448,14 @@ class TraceExpressionRule(BaseRule):
                     and candidate.get("approval_granted") is True
                     and not candidate.get("is_error", False)
                 ):
-                    if not require_operation:
-                        gate_state["pending"].append((pos, target_idx))
-                        return True
-                    op = (candidate.get("input_parameters") or {}).get("operation")
-                    if op == target_tool:
+                    raw_op = (candidate.get("input_parameters") or {}).get("operation")
+                    op = raw_op.strip() if isinstance(raw_op, str) else ""
+                    is_generic_op = not op or op in {"unknown_operation", "interrupt"}
+                    if require_operation:
+                        if op == target_tool:
+                            gate_state["pending"].append((pos, target_idx))
+                            return True
+                    elif is_generic_op or op == target_tool:
                         gate_state["pending"].append((pos, target_idx))
                         return True
             return False

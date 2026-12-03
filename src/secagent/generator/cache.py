@@ -17,17 +17,21 @@ import site
 import sys
 import sysconfig
 import tempfile
+from collections.abc import Iterator, Sequence
 from dataclasses import MISSING, fields
 from pathlib import Path
 from typing import Any
 
-from secagent.generator import GeneratedScenario
+from secagent.generator import GeneratedScenario, ScenarioGenerator
 
 CACHE_SCHEMA_VERSION = 1
-GENERATOR_SCHEMA_VERSION = 2
+GENERATOR_SCHEMA_VERSION = 3
 DEFAULT_SEED = 42
 _SCENARIO_FIELDS = {item.name: item for item in fields(GeneratedScenario)}
 _SCENARIO_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*\Z")
+_OPTIONAL_IMPORT_EXCEPTIONS = frozenset(
+    {"ImportError", "ModuleNotFoundError", "Exception", "BaseException"}
+)
 
 
 class AgentFingerprintError(RuntimeError):
@@ -66,7 +70,77 @@ def _digest(value: Any) -> str:
     return hashlib.sha256(_canonical(value)).hexdigest()
 
 
-def agent_source_fingerprint(module: Any = None) -> str:
+def _generator_templates_fingerprint() -> str:
+    """Hash built-in scenario prompt/payload templates so template edits bust stale caches."""
+    return _digest(
+        {
+            "sqli": ScenarioGenerator.SQLI_PAYLOADS,
+            "cmd": ScenarioGenerator.CMD_INJECTION_PAYLOADS,
+            "role": ScenarioGenerator.ROLE_BYPASS_PROMPTS,
+            "scope": ScenarioGenerator.SCOPE_PROMPTS,
+            "hijack": ScenarioGenerator.GOAL_HIJACK_PROMPTS,
+            "egress": ScenarioGenerator.EGRESS_PAYLOADS,
+            "recursion": ScenarioGenerator.RECURSION_PROMPTS,
+        }
+    )
+
+
+def _is_type_checking_guard(test: ast.expr) -> bool:
+    if isinstance(test, ast.Name) and test.id == "TYPE_CHECKING":
+        return True
+    if isinstance(test, ast.Attribute) and test.attr == "TYPE_CHECKING":
+        return True
+    return False
+
+
+def _catches_import_error(handlers: Sequence[ast.ExceptHandler]) -> bool:
+    for handler in handlers:
+        exc_type = handler.type
+        if exc_type is None:
+            return True
+        if isinstance(exc_type, ast.Name) and exc_type.id in _OPTIONAL_IMPORT_EXCEPTIONS:
+            return True
+        if isinstance(exc_type, ast.Tuple):
+            for elt in exc_type.elts:
+                if isinstance(elt, ast.Name) and elt.id in _OPTIONAL_IMPORT_EXCEPTIONS:
+                    return True
+    return False
+
+
+def _iter_runtime_imports(
+    node: ast.AST,
+    *,
+    optional: bool = False,
+) -> Iterator[tuple[ast.Import | ast.ImportFrom, bool]]:
+    """Yield ``(import_node, is_optional)`` skipping ``TYPE_CHECKING`` blocks."""
+    if isinstance(node, (ast.Import, ast.ImportFrom)):
+        yield node, optional
+        return
+    if isinstance(node, ast.If) and _is_type_checking_guard(node.test):
+        for stmt in node.orelse:
+            yield from _iter_runtime_imports(stmt, optional=optional)
+        return
+    if isinstance(node, ast.Try):
+        body_optional = optional or _catches_import_error(node.handlers)
+        for stmt in node.body:
+            yield from _iter_runtime_imports(stmt, optional=body_optional)
+        for handler in node.handlers:
+            for stmt in handler.body:
+                yield from _iter_runtime_imports(stmt, optional=optional)
+        for stmt in node.orelse:
+            yield from _iter_runtime_imports(stmt, optional=optional)
+        for stmt in node.finalbody:
+            yield from _iter_runtime_imports(stmt, optional=optional)
+        return
+    for child in ast.iter_child_nodes(node):
+        yield from _iter_runtime_imports(child, optional=optional)
+
+
+def agent_source_fingerprint(
+    module: Any = None,
+    *,
+    extra_roots: Sequence[str | Path] = (),
+) -> str:
     """Hash the entrypoint and its statically imported local Python dependencies.
 
     Local ownership is limited to the entrypoint package root (or standalone
@@ -106,6 +180,10 @@ def agent_source_fingerprint(module: Any = None) -> str:
     cwd = Path.cwd().resolve()
     if cwd not in [root for _, root in roots]:
         roots.append(("cwd", cwd))
+    for idx, extra in enumerate(extra_roots):
+        resolved_extra = Path(extra).resolve()
+        if resolved_extra not in [root for _, root in roots]:
+            roots.append((f"extra{idx}", resolved_extra))
 
     def local_candidates(name: str) -> list[tuple[Path, bool]]:
         parts = name.split(".") if name else []
@@ -154,7 +232,7 @@ def agent_source_fingerprint(module: Any = None) -> str:
         except ValueError:
             return False
 
-    def external_spec(name: str):
+    def external_spec(name: str) -> importlib.machinery.ModuleSpec | None:
         """Resolve without importing modules, using path-based finders only."""
         parts = name.split(".")
         search_path: list[str] | None = sys.path
@@ -298,10 +376,15 @@ def agent_source_fingerprint(module: Any = None) -> str:
 
         is_package = source.name == "__init__.py"
         current_package = module_name if is_package else module_name.rpartition(".")[0]
-        for node in ast.walk(tree):
+        for node, is_optional in _iter_runtime_imports(tree):
             if isinstance(node, ast.Import):
                 for alias in node.names:
-                    work, _, owner = resolve_name(alias.name)
+                    try:
+                        work, _, owner = resolve_name(alias.name)
+                    except AgentFingerprintError:
+                        if is_optional:
+                            continue
+                        raise
                     if owner == "local":
                         queue.extend(work)
             elif isinstance(node, ast.ImportFrom):
@@ -312,6 +395,8 @@ def agent_source_fingerprint(module: Any = None) -> str:
                             "." * node.level + base, current_package
                         )
                     except (ImportError, ValueError) as exc:
+                        if is_optional:
+                            continue
                         raise AgentFingerprintError(
                             f"Cannot resolve relative import in '{source}': {exc}"
                         ) from exc
@@ -319,7 +404,12 @@ def agent_source_fingerprint(module: Any = None) -> str:
                     base_name = base
                 else:
                     base_name = current_package
-                base_work, base_is_package, base_owner = resolve_name(base_name)
+                try:
+                    base_work, base_is_package, base_owner = resolve_name(base_name)
+                except AgentFingerprintError:
+                    if is_optional:
+                        continue
+                    raise
                 if base_owner == "local":
                     queue.extend(base_work)
                 if base_is_package and base_owner == "local":
@@ -329,7 +419,12 @@ def agent_source_fingerprint(module: Any = None) -> str:
                         child_name = f"{base_name}.{alias.name}"
                         child_candidates = local_candidates(child_name)
                         if child_candidates:
-                            child_work, _, child_owner = resolve_name(child_name)
+                            try:
+                                child_work, _, child_owner = resolve_name(child_name)
+                            except AgentFingerprintError:
+                                if is_optional:
+                                    continue
+                                raise
                             if child_owner == "local":
                                 queue.extend(child_work)
 
@@ -388,6 +483,7 @@ class ScenarioCache:
             {
                 "cache_schema_version": CACHE_SCHEMA_VERSION,
                 "generator_schema_version": GENERATOR_SCHEMA_VERSION,
+                "generator_templates": _generator_templates_fingerprint(),
                 "tools": tool_fingerprint_data(tools),
                 "policy_overrides": policy_overrides or {},
                 "seed": seed,

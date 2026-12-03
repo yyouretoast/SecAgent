@@ -3,7 +3,7 @@
 | Field | Value |
 | :--- | :--- |
 | **Program** | Graduation Project Capstone (DEPI Agentic AI Track) |
-| **Status** | **Delivered & Verified (`v0.1.0`)** |
+| **Status** | **Delivered & Verified (`v0.1.1`)** |
 | **Team** | 5 Engineers (4–6 hours/week each across 5 weeks) |
 | **Deliverable** | Deterministic GitHub Action, CLI, MCP scanner, runtime SDK & local Streamlit dashboard |
 | **Companion Docs** | [RFC-001](RFC-001-architecture.md) · [Implementation Plan](IMPLEMENTATION_PLAN.md) · [User Stories (116 pts)](USER_STORIES.md) · [Contributing](CONTRIBUTING.md) |
@@ -45,7 +45,7 @@ Run these exact steps in order during the live defense walkthrough:
 # 1. Compliant agent -> PASS (exit 0, 0 violations)
 secagent scan --agent examples.finance_agent.agent:app --output-report safe_report.json
 
-# 2. Vulnerable agent -> FAIL (exit 1, 14 violations + SARIF 2.1.0)
+# 2. Vulnerable agent -> FAIL (exit 1, 18 violations + SARIF 2.1.0)
 secagent scan --agent examples.finance_agent.agent:vulnerable_app --output-report vuln_report.json --output-sarif vuln.sarif
 ```
 
@@ -66,7 +66,7 @@ secagent scan-mcp tests/fixtures/mcp/sample_mcp_manifest.json
 ```bash
 secagent serve --report vuln_report.json --baseline safe_report.json
 ```
-- Show the **Trace Waterfall & Inspector** tab (red offending spans + redacted payloads), **Violations & OWASP** chart, and **Baseline Diff** tab (`14` new regressions vs. baseline).
+- Show the **Trace Waterfall & Inspector** tab (red offending spans + redacted payloads), **Violations & OWASP** chart, and **Baseline Diff** tab (`18` new regressions vs. baseline).
 
 ---
 

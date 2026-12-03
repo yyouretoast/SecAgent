@@ -277,9 +277,13 @@ class SecAgentGuardrail:
             resolve_permission_tier,
             tool_name,
         )
-        from secagent.harness.sandbox import BaseTool
 
-        if isinstance(tool, BaseTool):
+        try:
+            from langchain_core.tools import BaseTool
+        except ImportError:  # pragma: no cover - optional langgraph extra
+            BaseTool = None  # type: ignore[misc,assignment]
+
+        if BaseTool is not None and isinstance(tool, BaseTool):
             label = tool_name(tool)
             resolved_tier = resolve_permission_tier(label, explicit_tier_of(tool), self.overrides)
             update: dict[str, Any] = {}

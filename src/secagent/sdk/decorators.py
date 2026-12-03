@@ -30,6 +30,10 @@ def permission(tier: PermissionTier) -> Callable[[Callable[..., Any]], Callable[
             if inner_func is not None:
                 setattr(inner_func, "_secagent_permission_tier", tier)
 
+            inner_coro = getattr(func, "coroutine", None)
+            if inner_coro is not None:
+                setattr(inner_coro, "_secagent_permission_tier", tier)
+
             return func
 
         setattr(func, "_secagent_permission_tier", tier)

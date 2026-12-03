@@ -4,7 +4,7 @@
 | :--- | :--- |
 | **RFC ID** | RFC-001 |
 | **Title** | CI/CD Security Scanner & GitHub Action for Autonomous AI Agents |
-| **Status** | **IMPLEMENTED** (`v0.1.0`) |
+| **Status** | **IMPLEMENTED** (`v0.1.1`) |
 | **Program** | DEPI Agentic AI Track Capstone (5 engineers) |
 | **Companion Docs** | [Implementation Plan](IMPLEMENTATION_PLAN.md) · [User Stories](USER_STORIES.md) · [Team Playbook](PLAYBOOK.md) · [Security Policy](../SECURITY.md) |
 
@@ -140,7 +140,7 @@ flowchart TD
 
 | Criterion | Verified Result | Notes / Scope Boundary |
 | :--- | :--- | :--- |
-| **Automated Test Suite** | **465 passed** (`Py 3.11 / 3.12 / 3.13`) | `pytest tests/ -v`, `ruff`, `mypy src/secagent` green on `main` |
+| **Automated Test Suite** | **482 passed** (`Py 3.11 / 3.12 / 3.13`) | `pytest tests/ -v`, `ruff`, `mypy src/secagent` green on `main` |
 | **Core Wheel Isolation** | **Pass** (zero LangGraph installed) | Verified via CI `Core Wheel Packaging (No LangGraph)` job |
 | **In-Process Policy Eval Latency** | **`< 10 ms`** (eval), **`~1.5 s`** (full scan) | Well under `< 10 s` CI target |
 | **Parallel `--isolate` Latency** | **`~10.6 s`** (`devops_agent`, 12 scenarios) | Bounded `ThreadPoolExecutor` subprocess pool |

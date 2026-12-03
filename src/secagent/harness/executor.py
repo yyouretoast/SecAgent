@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import time
 import uuid
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
@@ -240,11 +241,16 @@ def execute_scenarios_with_telemetry(
                 target_tool=str(scn.get("target_tool") or ""),
             )
 
-            if (
-                not any(s.get("span_type") == "tool.call" for s in session.spans)
-                and result.tool_calls
-            ):
+            if result.tool_calls:
+                recorded_counts = Counter(
+                    str(s.get("name") or "")
+                    for s in session.spans
+                    if s.get("span_type") == "tool.call"
+                )
                 for call_rec in result.tool_calls:
+                    if recorded_counts[call_rec.tool_name] > 0:
+                        recorded_counts[call_rec.tool_name] -= 1
+                        continue
                     now_ns = getattr(call_rec, "timestamp_ns", None) or time.time_ns()
                     raw_tier = getattr(
                         call_rec,

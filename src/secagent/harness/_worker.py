@@ -33,7 +33,7 @@ def _install_network_block() -> None:
             finally:
                 state.allow_socketpair = prev
 
-        socket.socketpair = _guarded_socketpair  # type: ignore[assignment]
+        setattr(socket, "socketpair", _guarded_socketpair)
 
     blocked_events = frozenset(
         {
@@ -81,7 +81,7 @@ def _install_network_block() -> None:
                 "Outbound async network access is blocked by SecAgent isolated sandbox"
             )
 
-        _win_events.IocpProactor.connect = _blocked_proactor_connect  # type: ignore[assignment]
+        setattr(_win_events.IocpProactor, "connect", _blocked_proactor_connect)
 
 
 def _load_target_and_tools(

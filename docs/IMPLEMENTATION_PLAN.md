@@ -3,7 +3,7 @@
 | Field | Value |
 | :--- | :--- |
 | **Program** | DEPI Agentic AI Track Capstone (5-week delivery, 5 engineers) |
-| **Status** | **Delivered & Verified (`v0.1.0`)** |
+| **Status** | **Delivered & Verified (`v0.1.1`)** |
 | **Stack** | Python 3.11+, Pydantic v2, OpenTelemetry SDK, Typer, Rich, optional LangGraph & Streamlit |
 | **Related Docs** | [RFC-001](RFC-001-architecture.md) · [User Stories](USER_STORIES.md) · [Playbook](PLAYBOOK.md) · [README](../README.md) |
 
@@ -106,7 +106,7 @@ src/secagent/
 | **Week 2** | Harness + Telemetry integration | ✅ Complete | Agent runs emit Draft 2020-12 schema-valid traces |
 | **Week 3** | Generator + Policy Engine integration | ✅ Complete | Engine flags violating traces with exit `1` |
 | **Week 4** | CLI, GitHub Action & Streamlit dashboard | ✅ Complete | End-to-end `secagent scan` & `secagent serve` green |
-| **Week 5** | Hardening, OTLP/MCP/DSL/Isolation & defense prep | ✅ Complete | `465` tests, `ruff`, `mypy`, core wheel & live PR `#62` verified |
+| **Week 5** | Hardening, OTLP/MCP/DSL/Isolation & defense prep | ✅ Complete | `482` tests, `ruff`, `mypy`, core wheel & live PR `#62` verified |
 
 ---
 
@@ -114,7 +114,7 @@ src/secagent/
 
 | Target | Command |
 | :--- | :--- |
-| Full test suite (`465` tests) | `pytest tests/ -v` |
+| Full test suite (`482` tests) | `pytest tests/ -v` |
 | Lint, format & static types | `ruff check . && ruff format --check . && mypy src/secagent` |
 | 26-case synthetic regression benchmark | `python scripts/benchmark_eval.py` |
 | Core-only wheel smoke test | `uv build --wheel` (verified in CI `Core Wheel Packaging (No LangGraph)`) |

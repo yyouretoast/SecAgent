@@ -35,6 +35,7 @@ def format_markdown_report(
     result: Any,
     agent_name: str = "",
     scenarios_evaluated: int = 0,
+    report_path: str = "report.json",
 ) -> str:
     """Format an evaluation result (dict or object) as a GitHub PR Markdown triage comment."""
     status = escape_cell(_field(result, "status", "PASS") or "PASS")
@@ -139,11 +140,12 @@ def format_markdown_report(
         rows.append(row)
         running_len += len(row) + 1
 
+    safe_report_path = escape_cell(report_path or "report.json")
     body = header + table_header + "\n".join(rows) + "\n"
     if len(rows) < len(sorted_violations):
         body += (
             f"\n*Truncated: showing {len(rows)} of {len(sorted_violations)} violations "
-            "(see report.json for full details).*\n"
+            f"(see {safe_report_path} for full details).*\n"
         )
 
     evidence_lines: list[str] = []
@@ -173,7 +175,7 @@ def format_markdown_report(
         if len(body) + len(details_block) <= MAX_GITHUB_COMMENT_LENGTH:
             body += details_block
 
-    footer = "\n*Inspect trace waterfall locally: `secagent serve --report report.json`*\n"
+    footer = f"\n*Inspect trace waterfall locally: `secagent serve --report {safe_report_path}`*\n"
     if len(body) + len(footer) <= MAX_GITHUB_COMMENT_LENGTH:
         body += footer
 

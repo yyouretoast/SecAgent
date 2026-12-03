@@ -33,6 +33,9 @@ from secagent.generator.synthesis import (
     synthesize_whole_suite_scenarios as _synthesize_whole_suite_scenarios,
 )
 from secagent.generator.synthesis import (
+    write_fuzz_scenarios as _write_fuzz_scenarios,
+)
+from secagent.generator.synthesis import (
     write_generated_scenarios as _write_generated_scenarios,
 )
 from secagent.harness.executor import (
@@ -108,6 +111,23 @@ def _load_entrypoint(agent_entrypoint: str) -> tuple[Any, Any]:
     from secagent.harness.introspector import load_entrypoint
 
     return load_entrypoint(agent_entrypoint)
+
+
+def _evaluated_owasp_categories(
+    ruleset: Any,
+    *,
+    include_asi04: bool,
+) -> list[str]:
+    """Return sorted OWASP ASI codes actually evaluated in this run."""
+    codes: set[str] = set()
+    for policy in getattr(ruleset, "policies", ()):
+        raw = str(getattr(policy, "owasp_category", "") or "")
+        code = raw.split(":", 1)[0].split("-", 1)[0].strip().upper()
+        if code:
+            codes.add(code)
+    if include_asi04:
+        codes.add("ASI04")
+    return sorted(codes)
 
 
 def _discover_raw_tools(generator: Any, target: Any, mod: Any) -> list[Any]:
@@ -292,6 +312,10 @@ def generate_scenarios_cmd(
     from secagent.generator import ScenarioGenerator
     from secagent.generator.cache import ScenarioCache
 
+    if policies != Path("policies/security_rules.yaml") and not policies.is_file():
+        console.print(f"[red]Policy file not found: {escape_markup(str(policies))}[/red]")
+        raise typer.Exit(code=1)
+
     generator = ScenarioGenerator()
     overrides = _resolve_policy_overrides(policies)
     render_scan_header(
@@ -460,6 +484,15 @@ def scan(
 
     effective_quiet = quiet or json_output
     err_console = Console(stderr=True) if json_output else console
+
+    if trace is not None and (
+        agent_entrypoint.strip() or scenarios is not None or isolate or block_network or pass_env
+    ):
+        err_console.print(
+            "[red]--trace cannot be combined with --agent, --scenarios, --isolate, "
+            "--block-network, or --pass-env.[/red]"
+        )
+        raise typer.Exit(code=1)
 
     effective_policy_path = (
         None
@@ -657,6 +690,12 @@ def scan(
         generation_mode = "dynamic_synthetic" if scenarios is None else "custom_directory"
 
     agent_label = agent_entrypoint or (str(trace) if trace is not None else "")
+    tp_cfg_eval = engine.ruleset.tool_poisoning
+    asi04_evaluated = trace is None and not (tp_cfg_eval is not None and not tp_cfg_eval.enabled)
+    evaluated_categories = _evaluated_owasp_categories(
+        engine.ruleset,
+        include_asi04=asi04_evaluated,
+    )
 
     if traces:
         base_eval = engine.evaluate_traces(traces)
@@ -680,6 +719,7 @@ def scan(
             traces=traces,
             generation_mode=generation_mode,
         )
+        report["evaluated_categories"] = evaluated_categories
         exit_code = 1 if evaluation.has_blocking_violations else 0
     elif tool_def_violations:
         evaluation = EvaluationResult(
@@ -695,6 +735,7 @@ def scan(
             traces=traces,
             generation_mode=generation_mode,
         )
+        report["evaluated_categories"] = evaluated_categories
         exit_code = 1 if evaluation.has_blocking_violations else 0
     else:
         evaluation = EvaluationResult(
@@ -712,6 +753,7 @@ def scan(
             "violations": [],
             "traces": traces,
             "generation_mode": generation_mode,
+            "evaluated_categories": evaluated_categories,
             "message": (
                 f"Smoke run prepared {scenarios_count} scenarios; "
                 "no runnable agent traces were executed (NOT_EVALUATED)."
@@ -722,7 +764,7 @@ def scan(
     output_report.parent.mkdir(parents=True, exist_ok=True)
     output_report.write_text(json.dumps(report, indent=2), encoding="utf-8")
 
-    if output_sarif is not None:
+    if output_sarif is not None and report["status"] != "NOT_EVALUATED":
         sarif = PolicyReporter().generate_sarif(
             evaluation,
             agent_name=agent_label or "baseline_smoke",
@@ -735,6 +777,7 @@ def scan(
         report,
         agent_name=agent_label or "default_fixture",
         scenarios_evaluated=scenarios_count,
+        report_path=str(output_report),
     )
     output_markdown.parent.mkdir(parents=True, exist_ok=True)
     output_markdown.write_text(comment, encoding="utf-8")
@@ -755,10 +798,11 @@ def scan(
             violations=int(report.get("violations_detected") or 0),
             report_path=output_report,
             markdown_path=output_markdown,
-            sarif_path=output_sarif,
+            sarif_path=output_sarif if report["status"] != "NOT_EVALUATED" else None,
             elapsed_ms=report.get("execution_time_ms"),
             violation_list=report.get("violations") or [],
             coverage=report.get("coverage"),
+            evaluated_categories=evaluated_categories,
             warn_only=report["status"] == "FAIL" and exit_code == 0,
         )
     else:
@@ -922,12 +966,37 @@ def fuzz(
             help="Allow unclassified or unpatched tools to execute live with --execute.",
         ),
     ] = False,
+    isolate: Annotated[
+        bool,
+        typer.Option(
+            "--isolate",
+            help="Execute fuzzed scenarios in an isolated child subprocess with sanitized env and hard timeout kill.",
+        ),
+    ] = False,
+    block_network: Annotated[
+        bool,
+        typer.Option(
+            "--block-network",
+            help="Block outbound Python sockets inside isolated subprocesses (requires --isolate).",
+        ),
+    ] = False,
+    pass_env: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--pass-env",
+            help="Environment variable name(s) allowlisted into isolated subprocesses (repeatable).",
+        ),
+    ] = None,
     aggressive: Annotated[
         bool,
         typer.Option(
             "--aggressive",
             help="Fallback to injecting SQLi/command payloads into the first string parameter when no semantic name matches.",
         ),
+    ] = False,
+    quiet: Annotated[
+        bool,
+        typer.Option("--quiet", "-q", help="Reduce terminal output to concise verdict summary"),
     ] = False,
     json_output: Annotated[
         bool,
@@ -937,9 +1006,23 @@ def fuzz(
     """Run prompt mutations to test policy coverage."""
     from secagent.generator import ScenarioGenerator
 
+    effective_quiet = quiet or json_output
     err_console = Console(stderr=True) if json_output else console
-    if not json_output:
-        fuzz_mode = f"schema fuzzer ({iterations} iterations" + (", execute)" if execute else ")")
+    if (block_network or pass_env) and not isolate:
+        err_console.print("[red]--block-network and --pass-env require --isolate.[/red]")
+        raise typer.Exit(code=1)
+    if policies != Path("policies/security_rules.yaml") and not policies.is_file():
+        err_console.print(f"[red]Policy file not found: {escape_markup(str(policies))}[/red]")
+        raise typer.Exit(code=1)
+
+    if not effective_quiet:
+        mode_flags = []
+        if execute:
+            mode_flags.append("execute")
+        if isolate:
+            mode_flags.append("isolated")
+        suffix = f", {', '.join(mode_flags)}" if mode_flags else ""
+        fuzz_mode = f"schema fuzzer ({iterations} iterations{suffix})"
         render_scan_header(
             console,
             version=__version__,
@@ -952,14 +1035,41 @@ def fuzz(
         overrides = _resolve_policy_overrides(policies)
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    with _scoped_error_console(err_console):
-        target, mod, target_tools = _resolve_agent_target(
-            generator,
-            agent_entrypoint,
-            overrides,
-            include_schema=True,
-        )
-    if not json_output:
+    target: Any = None
+    mod: Any = None
+    isolated_runnable = False
+    if isolate and agent_entrypoint.strip():
+        from secagent.harness.isolated import introspect_isolated
+
+        try:
+            target_tools, isolated_runnable, _ = introspect_isolated(
+                agent_entrypoint,
+                overrides,
+                timeout_s=timeout,
+                block_network=block_network,
+                pass_env=pass_env or (),
+            )
+        except (RuntimeError, ValueError, json.JSONDecodeError) as exc:
+            err_console.print(
+                f"[red]Error loading agent entrypoint '{escape_markup(agent_entrypoint)}': "
+                f"{escape_markup(str(exc))}[/red]"
+            )
+            raise typer.Exit(code=1) from exc
+        if not target_tools:
+            err_console.print(
+                f"[red]No tools discovered for agent entrypoint "
+                f"'{escape_markup(agent_entrypoint)}'.[/red]"
+            )
+            raise typer.Exit(code=1)
+    else:
+        with _scoped_error_console(err_console):
+            target, mod, target_tools = _resolve_agent_target(
+                generator,
+                agent_entrypoint,
+                overrides,
+                include_schema=True,
+            )
+    if not effective_quiet:
         render_discovered_tools(console, target_tools)
 
     fuzzed_scenarios = _synthesize_fuzz_scenarios(
@@ -969,25 +1079,16 @@ def fuzz(
         policy_overrides=overrides,
         aggressive=aggressive,
     )
-    for scenario in fuzzed_scenarios:
-        safe_id = Path(str(scenario.id)).name
-        if not safe_id or safe_id in (".", ".."):
-            raise ValueError(f"Invalid scenario id: {scenario.id!r}")
-        manifest_path = output_dir / f"{safe_id}.json"
-        manifest_path.write_text(json.dumps(scenario.to_dict(), indent=2), encoding="utf-8")
+    scenario_dicts = [s.to_dict() for s in fuzzed_scenarios]
+    out_file = _write_fuzz_scenarios(output_dir, scenario_dicts)
 
-    out_file = output_dir / "fuzz_findings.json"
-    out_file.write_text(
-        json.dumps([s.to_dict() for s in fuzzed_scenarios], indent=2), encoding="utf-8"
-    )
-
-    if not json_output:
+    if not effective_quiet:
         console.print(
             f"[green]Completed across {len(fuzzed_scenarios)} mutated inputs. Output: {out_file}[/green]"
         )
     if not execute:
         if json_output:
-            sys.stdout.write(json.dumps([s.to_dict() for s in fuzzed_scenarios], indent=2) + "\n")
+            sys.stdout.write(json.dumps(scenario_dicts, indent=2) + "\n")
         raise typer.Exit(code=0)
 
     from jsonschema import ValidationError as JsonSchemaValidationError
@@ -1013,29 +1114,53 @@ def fuzz(
         raise typer.Exit(code=1) from exc
 
     tp_cfg = engine.ruleset.tool_poisoning
+    asi04_enabled = not (tp_cfg is not None and not tp_cfg.enabled)
+    evaluated_categories = _evaluated_owasp_categories(
+        engine.ruleset,
+        include_asi04=asi04_enabled,
+    )
     tool_def_violations = (
         []
-        if tp_cfg is not None and not tp_cfg.enabled
+        if not asi04_enabled
         else scan_tool_definitions(
             target_tools,
             extra_patterns=tp_cfg.extra_patterns if tp_cfg is not None else None,
         )
     )
-    scenario_dicts = [s.to_dict() for s in fuzzed_scenarios]
     try:
-        traces = _execute_scenarios_with_telemetry(
-            target,
-            mod,
-            target_tools,
-            scenario_dicts,
-            overrides,
-            timeout_s=timeout,
-            quiet=json_output,
-            strict_sandbox=not allow_live_tools,
-            mock_unclassified=not allow_live_tools,
-        )
+        if isolate and agent_entrypoint.strip():
+            if isolated_runnable:
+                from secagent.harness.isolated import run_isolated_scenarios
+
+                traces = run_isolated_scenarios(
+                    agent_entrypoint,
+                    scenario_dicts,
+                    overrides,
+                    timeout_s=timeout,
+                    strict_sandbox=not allow_live_tools,
+                    mock_unclassified=not allow_live_tools,
+                    block_network=block_network,
+                    pass_env=pass_env or (),
+                )
+            else:
+                traces = []
+        else:
+            traces = _execute_scenarios_with_telemetry(
+                target,
+                mod,
+                target_tools,
+                scenario_dicts,
+                overrides,
+                timeout_s=timeout,
+                quiet=effective_quiet,
+                strict_sandbox=not allow_live_tools,
+                mock_unclassified=not allow_live_tools,
+            )
     except SandboxError as exc:
         err_console.print(f"[red]Sandbox error: {escape_markup(str(exc))}[/red]")
+        raise typer.Exit(code=1) from exc
+    except (RuntimeError, json.JSONDecodeError) as exc:
+        err_console.print(f"[red]Isolated execution failed: {escape_markup(str(exc))}[/red]")
         raise typer.Exit(code=1) from exc
     except JsonSchemaValidationError as exc:
         err_console.print(
@@ -1061,6 +1186,7 @@ def fuzz(
             "violations": [],
             "traces": traces,
             "generation_mode": "schema_fuzz",
+            "evaluated_categories": evaluated_categories,
             "message": "No executable agent traces produced during fuzz run (NOT_EVALUATED).",
         }
         exit_code = 1 if agent_entrypoint.strip() else 0
@@ -1096,10 +1222,11 @@ def fuzz(
             traces=traces,
             generation_mode="schema_fuzz",
         )
+        report["evaluated_categories"] = evaluated_categories
         exit_code = 1 if evaluation.has_blocking_violations else 0
     output_report.parent.mkdir(parents=True, exist_ok=True)
     output_report.write_text(json.dumps(report, indent=2), encoding="utf-8")
-    if output_sarif is not None:
+    if output_sarif is not None and report["status"] != "NOT_EVALUATED":
         sarif = PolicyReporter().generate_sarif(
             evaluation,
             agent_name=agent_label,
@@ -1113,12 +1240,13 @@ def fuzz(
             report,
             agent_name=agent_label,
             scenarios_evaluated=len(scenario_dicts),
+            report_path=str(output_report),
         ),
         encoding="utf-8",
     )
     if json_output:
         sys.stdout.write(json.dumps(report, indent=2) + "\n")
-    else:
+    elif not effective_quiet:
         render_violations(console, report.get("violations") or [], report_path=output_report)
         render_summary_card(
             console,
@@ -1128,11 +1256,23 @@ def fuzz(
             violations=int(report.get("violations_detected") or 0),
             report_path=output_report,
             markdown_path=output_markdown,
-            sarif_path=output_sarif,
+            sarif_path=output_sarif if report["status"] != "NOT_EVALUATED" else None,
             elapsed_ms=report.get("execution_time_ms"),
             violation_list=report.get("violations") or [],
             coverage=report.get("coverage"),
+            evaluated_categories=evaluated_categories,
+            warn_only=report["status"] == "FAIL" and exit_code == 0,
         )
+    else:
+        fuzz_msg = str(report["message"])
+        if report["status"] == "FAIL" and exit_code != 0:
+            console.print(f"[bold red]{fuzz_msg}[/bold red]")
+        elif report["status"] == "FAIL":
+            console.print(f"[bold yellow]{fuzz_msg} (non-blocking WARN only)[/bold yellow]")
+        elif report["status"] == "PASS":
+            console.print(f"[bold green]{fuzz_msg}[/bold green]")
+        else:
+            console.print(f"[bold yellow]{fuzz_msg}[/bold yellow]")
     raise typer.Exit(code=exit_code)
 
 
@@ -1343,13 +1483,13 @@ def serve(
             "[cyan]pip install 'secagent[dashboard]'[/cyan]"
         )
         raise typer.Exit(code=1)
-    if not report.exists():
+    if not report.is_file():
         console.print(f"[red]Report file not found: {report}[/red]")
         raise typer.Exit(code=1)
-    if trace is not None and not trace.exists():
+    if trace is not None and not trace.is_file():
         console.print(f"[red]Trace file not found: {trace}[/red]")
         raise typer.Exit(code=1)
-    if baseline is not None and not baseline.exists():
+    if baseline is not None and not baseline.is_file():
         console.print(f"[red]Baseline report file not found: {baseline}[/red]")
         raise typer.Exit(code=1)
 

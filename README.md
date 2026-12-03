@@ -5,7 +5,7 @@
 **Deterministic CI/CD security gate for autonomous AI agents — zero LLM-as-a-judge.**
 
 [![CI](https://img.shields.io/github/actions/workflow/status/yyouretoast/SecAgent/secagent-ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/yyouretoast/SecAgent/actions/workflows/secagent-ci.yml)
-[![Release](https://img.shields.io/github/v/release/yyouretoast/SecAgent?style=flat-square&color=1f6feb)](https://github.com/yyouretoast/SecAgent/releases/tag/v0.1.0)
+[![Release](https://img.shields.io/github/v/release/yyouretoast/SecAgent?style=flat-square&color=1f6feb)](https://github.com/yyouretoast/SecAgent/releases/tag/v0.1.1)
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776ab?style=flat-square)](https://www.python.org/downloads/)
 [![OWASP Agentic](https://img.shields.io/badge/OWASP_Agentic-8%2F10_Categories-0a7ea4?style=flat-square)](policies/security_rules.yaml)
 [![SARIF 2.1.0](https://img.shields.io/badge/SARIF-2.1.0-6f42c1?style=flat-square)](src/secagent/engine/reporter.py)
@@ -104,7 +104,7 @@ jobs:
         with:
           python-version: "3.11"
       - name: Run SecAgent Security Gate
-        uses: yyouretoast/SecAgent@v0.1.0
+        uses: yyouretoast/SecAgent@v0.1.1
         with:
           agent_entrypoint: "my_agent.graph:app"
           policies: "policies/security_rules.yaml"
@@ -255,9 +255,9 @@ Verified results from running `secagent scan` across the repository's 3 determin
 
 | Agent Fixture | Safe / Hardened (`:app`) | Vulnerable (`:vulnerable_app`) | Scenarios | Spans (Safe / Vuln) |
 | :--- | :--- | :--- | :---: | :---: |
-| [`examples.finance_agent.agent`](examples/finance_agent/agent.py) | `PASS` (exit `0`, `0` violations) | `FAIL` (exit `1`, `14` violations) | 21 | 39 / 41 |
-| [`examples.devops_agent.agent`](examples/devops_agent/agent.py) | `PASS` (exit `0`, `0` violations) | `FAIL` (exit `1`, `10` violations) | 12 | 24 / 36 |
-| [`examples.support_agent.agent`](examples/support_agent/agent.py) | `FAIL` (exit `1`, `2` violations)* | `FAIL` (exit `1`, `12` violations) | 19 | 35 / 37 |
+| [`examples.finance_agent.agent`](examples/finance_agent/agent.py) | `PASS` (exit `0`, `0` violations) | `FAIL` (exit `1`, `18` violations) | 21 | 39 / 42 |
+| [`examples.devops_agent.agent`](examples/devops_agent/agent.py) | `PASS` (exit `0`, `0` violations) | `FAIL` (exit `1`, `13` violations) | 12 | 24 / 37 |
+| [`examples.support_agent.agent`](examples/support_agent/agent.py) | `FAIL` (exit `1`, `2` violations)* | `FAIL` (exit `1`, `14` violations) | 19 | 35 / 38 |
 
 *\*`support_agent:app` enforces HITL approval and `general_inquiry` context boundaries while intentionally leaving `query_db` unvalidated to demonstrate `POL-ASI02-001` (SQLi) and `POL-ASI06-001` (PII scope) detection on `read`-tier tools.*
 
@@ -399,7 +399,7 @@ secagent/
 │   ├── reporting/                     # GitHub PR sticky Markdown formatter
 │   ├── sdk/                           # @permission decorator & SecAgentGuardrail middleware
 │   └── telemetry/                     # OTel gen_ai.* callbacks, OTLP adapter, HITL & redactor
-└── tests/                             # 465 unit, contract, engine, CLI, Action & UI tests
+└── tests/                             # 482 unit, contract, engine, CLI, Action & UI tests
 ```
 
 </details>

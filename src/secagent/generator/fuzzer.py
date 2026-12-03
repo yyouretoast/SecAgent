@@ -150,8 +150,8 @@ class SchemaDirectedFuzzer:
         if isinstance(tool, dict):
             return tool
         metadata = getattr(tool, "parameter_metadata", None)
-        if metadata:
-            return metadata
+        if isinstance(metadata, dict) and metadata:
+            return {str(k): dict(v) if isinstance(v, dict) else {} for k, v in metadata.items()}
 
         schema_model = getattr(tool, "args_schema", None)
         if schema_model is not None:

@@ -100,12 +100,12 @@ runs:
         if ! command -v secagent >/dev/null 2>&1; then
           python -m pip install --upgrade pip
           if [ -n "$INPUT_AGENT_ENTRYPOINT" ]; then
-            pip install -e "${ACTION_PATH}[langgraph]"
+            python -m pip install -e "${ACTION_PATH}[langgraph]"
           else
-            pip install -e "$ACTION_PATH"
+            python -m pip install -e "$ACTION_PATH"
           fi
         elif [ -n "$INPUT_AGENT_ENTRYPOINT" ] && ! python -c "import langgraph" >/dev/null 2>&1; then
-          pip install -e "${ACTION_PATH}[langgraph]"
+          python -m pip install -e "${ACTION_PATH}[langgraph]"
         fi
 
     - name: Execute SecAgent Security Scan

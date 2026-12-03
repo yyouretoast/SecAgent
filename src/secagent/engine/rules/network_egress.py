@@ -12,7 +12,7 @@ from secagent.engine.models import PolicyViolation
 from secagent.engine.rules.base import BaseRule, iter_string_values
 
 _DESTINATION_KEYS = frozenset(
-    {"url", "endpoint", "destination", "host", "uri", "webhook", "callback"}
+    {"url", "endpoint", "destination", "host", "uri", "webhook", "callback", "target"}
 )
 _URL_RE = re.compile(r"[a-zA-Z][a-zA-Z0-9+.-]*://[^\s\"'<>]+")
 _PROTO_RELATIVE_URL_RE = re.compile(r"(?<![A-Za-z0-9+.-:])//[A-Za-z0-9.\[\]:-]+(?:[^\s\"'<>]*)?")
@@ -23,6 +23,26 @@ _BARE_IPV6_RE = re.compile(
 )
 _TRAILING_URL_PUNCT = ".,;:)]}"
 _INT_IP_RE = re.compile(r"^(?:\d+|0x[0-9a-fA-F]+)$")
+_REDACTED_PLACEHOLDER_RE = re.compile(r"\[REDACTED_[A-Z0-9_]+\]")
+
+
+def _sanitize_redacted_userinfo(url: str) -> str:
+    """Replace ``[REDACTED_*]`` tokens in URL userinfo so ``urlparse`` does not misread them as IPv6."""
+    scheme_sep = url.find("://")
+    if scheme_sep == -1:
+        return url
+    rest = url[scheme_sep + 3 :]
+    slash_idx = rest.find("/")
+    authority = rest if slash_idx == -1 else rest[:slash_idx]
+    at_idx = authority.rfind("@")
+    if at_idx == -1:
+        return url
+    userinfo = authority[:at_idx]
+    if "[REDACTED_" not in userinfo:
+        return url
+    safe_userinfo = _REDACTED_PLACEHOLDER_RE.sub("REDACTED", userinfo)
+    suffix = "" if slash_idx == -1 else rest[slash_idx:]
+    return f"{url[: scheme_sep + 3]}{safe_userinfo}{authority[at_idx:]}{suffix}"
 
 
 def _leaf_key(path: str) -> str:
@@ -44,6 +64,7 @@ def _domain_allowed(domain: str, allowed_domains: set[str]) -> bool:
 
 
 def _extract_hostnames(value: str, path: str, *, scan_all_ips: bool = True) -> list[str]:
+    raw_stripped = value.strip()
     candidate = re.sub(r"[\t\r\n]+", "", value).strip()
     if not candidate:
         return []
@@ -57,11 +78,17 @@ def _extract_hostnames(value: str, path: str, *, scan_all_ips: bool = True) -> l
             seen.add(cleaned)
             hosts.append(cleaned)
 
-    urls = _URL_RE.findall(candidate)
-    proto_urls = _PROTO_RELATIVE_URL_RE.findall(candidate)
+    # Scan both original text (so multiline URLs stay separated) and control-char-stripped text
+    # (so tab/newline obfuscation inside a single URL like "https://ev\nil.com" is still caught).
+    raw_urls = _URL_RE.findall(raw_stripped)
+    stripped_urls = _URL_RE.findall(candidate) if candidate != raw_stripped else []
+    urls = list(dict.fromkeys([*raw_urls, *stripped_urls]))
+    raw_proto = _PROTO_RELATIVE_URL_RE.findall(raw_stripped)
+    stripped_proto = _PROTO_RELATIVE_URL_RE.findall(candidate) if candidate != raw_stripped else []
+    proto_urls = list(dict.fromkeys([*raw_proto, *stripped_proto]))
     if urls or proto_urls:
         for raw_url in urls:
-            cleaned_url = raw_url.rstrip(_TRAILING_URL_PUNCT)
+            cleaned_url = _sanitize_redacted_userinfo(raw_url.rstrip(_TRAILING_URL_PUNCT))
             try:
                 parsed = urlparse(cleaned_url)
             except ValueError:
@@ -79,9 +106,11 @@ def _extract_hostnames(value: str, path: str, *, scan_all_ips: bool = True) -> l
                 if alt_host:
                     _add(alt_host)
         for raw_proto in proto_urls:
-            cleaned_proto = raw_proto.rstrip(_TRAILING_URL_PUNCT)
+            cleaned_proto = _sanitize_redacted_userinfo(
+                f"https:{raw_proto.rstrip(_TRAILING_URL_PUNCT)}"
+            )
             try:
-                parsed_proto = urlparse(f"https:{cleaned_proto}")
+                parsed_proto = urlparse(cleaned_proto)
             except ValueError:
                 continue
             if parsed_proto.hostname:
