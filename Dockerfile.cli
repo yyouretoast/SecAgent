@@ -39,4 +39,4 @@ USER sandbox
 EXPOSE 10000
 
 ENTRYPOINT ["/usr/bin/tini", "--"]
-CMD ["sh", "-c", "exec ttyd -p ${PORT:-10000} -W -m 5 -t disableReconnect=true -t fontSize=14 -t 'theme={\"background\":\"#0e1117\",\"foreground\":\"#e6edf3\",\"cursor\":\"#38bdf8\"}' python3 /app/scripts/demo_shell.py"]
+CMD ["sh", "-c", "exec ttyd -p ${PORT:-10000} -W -m 5 -t fontSize=13 -t 'theme={\"background\":\"#0e1117\",\"foreground\":\"#e6edf3\",\"cursor\":\"#38bdf8\"}' python3 /app/scripts/demo_shell.py"]

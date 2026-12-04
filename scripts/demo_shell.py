@@ -2,17 +2,19 @@
 
 from __future__ import annotations
 
+import importlib
 import os
 import re
 import shlex
 import shutil
-import subprocess
+import signal
 import sys
 import tempfile
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+import click.exceptions
 from rich import box
 from rich.console import Console
 from rich.markup import escape
@@ -500,31 +502,51 @@ def _cat_session_file(console: Console, raw_path: str, session_dir: Path) -> Non
         console.print(f"\n[dim]... truncated ({len(lines)} total lines)[/]")
 
 
-def _run_secagent_subprocess(
+def _ensure_repo_sys_path(repo_root: Path) -> None:
+    for entry in (str(repo_root), str(repo_root / "src")):
+        if entry not in sys.path:
+            sys.path.insert(0, entry)
+
+
+def _run_secagent_inprocess(
     args: Sequence[str],
     *,
     session_dir: Path,
     repo_root: Path,
 ) -> int:
-    env = os.environ.copy()
-    existing_pp = env.get("PYTHONPATH", "")
-    src_dir = str(repo_root / "src")
-    repo_str = str(repo_root)
-    env["PYTHONPATH"] = os.pathsep.join(
-        p for p in (src_dir, repo_str, existing_pp) if p
-    )
-    env.setdefault("TERM", "xterm-256color")
-    env.setdefault("COLORTERM", "truecolor")
+    _ensure_repo_sys_path(repo_root)
+    from secagent.cli import app as cli_app
 
-    proc = subprocess.run(
-        [sys.executable, "-m", "secagent.cli", *args],
-        cwd=str(session_dir),
-        env=env,
-        shell=False,
-        timeout=COMMAND_TIMEOUT_SECONDS,
-        check=False,
-    )
-    return proc.returncode
+    prev_cwd = Path.cwd()
+    alarm_supported = hasattr(signal, "SIGALRM")
+    prev_handler = None
+    if alarm_supported:
+
+        def _on_timeout(_signum: int, _frame: object) -> None:
+            raise TimeoutError(f"Command exceeded {COMMAND_TIMEOUT_SECONDS}s limit")
+
+        prev_handler = signal.signal(signal.SIGALRM, _on_timeout)
+        signal.alarm(COMMAND_TIMEOUT_SECONDS)
+
+    os.chdir(session_dir)
+    try:
+        ret = cli_app(args=list(args), prog_name="secagent", standalone_mode=False)
+        return ret if isinstance(ret, int) and not isinstance(ret, bool) else 0
+    except click.exceptions.Exit as exc:
+        return int(exc.exit_code or 0)
+    except SystemExit as exc:
+        return exc.code if isinstance(exc.code, int) else (0 if exc.code is None else 1)
+    except click.ClickException as exc:
+        exc.show()
+        return exc.exit_code
+    except click.exceptions.Abort:
+        return 1
+    finally:
+        if alarm_supported:
+            signal.alarm(0)
+            if prev_handler is not None:
+                signal.signal(signal.SIGALRM, prev_handler)
+        os.chdir(prev_cwd)
 
 
 def run_interactive_shell(*, repo_root: Path = REPO_ROOT) -> int:
@@ -557,16 +579,24 @@ def run_interactive_shell(*, repo_root: Path = REPO_ROOT) -> int:
         pass
 
     console = Console()
+    _ensure_repo_sys_path(repo_root)
+    importlib.import_module("secagent.cli")
     with tempfile.TemporaryDirectory(prefix="secagent_demo_") as tmp:
         session_dir = Path(tmp)
         prepare_session_workspace(session_dir, repo_root=repo_root)
 
-        render_welcome_banner(console, __version__)
+        prev_cwd = Path.cwd()
+        os.chdir(session_dir)
+        try:
+            render_welcome_banner(console, __version__)
+        finally:
+            os.chdir(prev_cwd)
         render_quick_demos(console)
 
         last_preset: str | None = None
 
         while True:
+            sys.stdout.flush()
             try:
                 raw = input("secagent> ").strip()
             except (EOFError, KeyboardInterrupt):
@@ -640,7 +670,7 @@ def run_interactive_shell(*, repo_root: Path = REPO_ROOT) -> int:
                 continue
 
             try:
-                exit_code = _run_secagent_subprocess(
+                exit_code = _run_secagent_inprocess(
                     validated.args,
                     session_dir=session_dir,
                     repo_root=repo_root,
@@ -648,7 +678,7 @@ def run_interactive_shell(*, repo_root: Path = REPO_ROOT) -> int:
                 if validated.preset_hint:
                     last_preset = validated.preset_hint
                 console.print(f"[dim](exit code {exit_code})[/]")
-            except subprocess.TimeoutExpired:
+            except TimeoutError:
                 console.print(
                     f"[red]Command timed out after {COMMAND_TIMEOUT_SECONDS}s in demo sandbox.[/]"
                 )

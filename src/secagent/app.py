@@ -428,22 +428,33 @@ def _render_live_cli_tab(cli_url: str | None) -> None:
     st.markdown("#### Interactive SecAgent Rich CLI")
     if cli_url:
         st.caption(
-            "Run live `secagent` commands in the browser PTY below (`1`–`4` shortcuts or any "
-            "`secagent` subcommand) to see the full Rich terminal UI and progress bars."
+            "Launch the live browser terminal (`ttyd` PTY) to type `secagent` commands or "
+            "press `1`–`4` for instant Rich UI demos with animated progress bars."
         )
         link_icon = _opt_kwargs(st.link_button, icon=":material/open_in_new:")
-        st.link_button("Open full-screen terminal", cli_url, **link_icon)
-        if hasattr(st, "iframe"):
-            st.iframe(
-                cli_url,
-                height=620,
-                width="stretch",
-                alt="SecAgent live interactive Rich CLI terminal",
-            )
-        else:
-            import streamlit.components.v1 as components
+        type_kw = _opt_kwargs(st.link_button, type="primary")
+        st.link_button("Launch Interactive Rich CLI", cli_url, **type_kw, **link_icon)
+        st.code(
+            "# Inside the live terminal:\n"
+            "1        # Scan vulnerable finance agent (FAIL + CRIT/HIGH)\n"
+            "2        # Scan compliant finance agent (PASS)\n"
+            "3        # Audit poisoned MCP manifest (ASI04)\n"
+            "4        # Fuzz tool policy boundaries\n"
+            "serve    # Print deep link back to this dashboard",
+            language="bash",
+        )
+        if st.checkbox("Embed terminal inline (wide screens)", value=False):
+            if hasattr(st, "iframe"):
+                st.iframe(
+                    cli_url,
+                    height=600,
+                    width="stretch",
+                    alt="SecAgent live interactive Rich CLI terminal",
+                )
+            else:
+                import streamlit.components.v1 as components
 
-            components.iframe(cli_url, height=620, scrolling=True)
+                components.iframe(cli_url, height=600, scrolling=True)
         return
 
     st.caption(
@@ -862,9 +873,9 @@ def render_dashboard(
     with title_col:
         st.title("SecAgent Security Audit Dashboard")
     with dl_col:
-        dl_icon = _opt_kwargs(st.download_button, icon=":material/download:")
+        dl_icon = _opt_kwargs(st.download_button, icon=":material/download:", help="Download report.json")
         st.download_button(
-            "Download JSON",
+            "JSON",
             data=json.dumps(report, indent=2),
             file_name="report.json",
             mime="application/json",
