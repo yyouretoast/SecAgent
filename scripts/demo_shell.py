@@ -14,7 +14,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-import click.exceptions
+import typer
 from rich import box
 from rich.console import Console
 from rich.markup import escape
@@ -532,15 +532,19 @@ def _run_secagent_inprocess(
     try:
         ret = cli_app(args=list(args), prog_name="secagent", standalone_mode=False)
         return ret if isinstance(ret, int) and not isinstance(ret, bool) else 0
-    except click.exceptions.Exit as exc:
+    except typer.Exit as exc:
         return int(exc.exit_code or 0)
+    except typer.Abort:
+        return 1
     except SystemExit as exc:
         return exc.code if isinstance(exc.code, int) else (0 if exc.code is None else 1)
-    except click.ClickException as exc:
-        exc.show()
-        return exc.exit_code
-    except click.exceptions.Abort:
-        return 1
+    except Exception as exc:
+        show_fn = getattr(exc, "show", None)
+        exit_code = getattr(exc, "exit_code", None)
+        if callable(show_fn) and isinstance(exit_code, int):
+            show_fn()
+            return exit_code
+        raise
     finally:
         if alarm_supported:
             signal.alarm(0)
