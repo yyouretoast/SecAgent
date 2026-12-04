@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import argparse
 import copy
+import importlib.util
 import inspect
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -228,7 +230,7 @@ def _run_demo_cli(
     env["PYTHONPATH"] = os.pathsep.join(
         p for p in (str(repo_root / "src"), str(repo_root), existing_pp) if p
     )
-    subprocess.run(
+    proc = subprocess.run(
         [sys.executable, "-m", "secagent.cli", *cli_args],
         cwd=str(cwd),
         env=env,
@@ -238,7 +240,9 @@ def _run_demo_cli(
         check=False,
     )
     if not output_file.is_file():
-        raise FileNotFoundError(f"Demo scan did not produce {output_file.name}")
+        detail = (proc.stderr or proc.stdout or "").strip()
+        suffix = f" ({detail[-400:]})" if detail else f" (exit code {proc.returncode})"
+        raise FileNotFoundError(f"Demo scan did not produce {output_file.name}{suffix}")
     data = json.loads(output_file.read_text(encoding="utf-8"))
     if not isinstance(data, dict):
         raise ValueError(f"Expected JSON object in {output_file.name}")
@@ -248,14 +252,15 @@ def _run_demo_cli(
 def _build_demo_bundle(preset: str) -> tuple[dict[str, Any], dict[str, Any] | None]:
     repo_root = _repo_root()
     policies_path = repo_root / "policies" / "security_rules.yaml"
+    has_langgraph = importlib.util.find_spec("langgraph") is not None
     with tempfile.TemporaryDirectory(prefix="secagent_st_demo_") as tmp:
         work = Path(tmp)
         policy_args = ["--policies", str(policies_path)] if policies_path.is_file() else []
 
         if preset == "safe":
             safe_out = work / "safe_report.json"
-            safe_report = _run_demo_cli(
-                [
+            if has_langgraph:
+                safe_args = [
                     "scan",
                     "--agent",
                     "examples.finance_agent.agent:app",
@@ -263,7 +268,20 @@ def _build_demo_bundle(preset: str) -> tuple[dict[str, Any], dict[str, Any] | No
                     "--output-report",
                     str(safe_out),
                     "--quiet",
-                ],
+                ]
+            else:
+                sample_trace = repo_root / "tests" / "fixtures" / "sample_trace.json"
+                safe_args = [
+                    "scan",
+                    "--trace",
+                    str(sample_trace),
+                    *policy_args,
+                    "--output-report",
+                    str(safe_out),
+                    "--quiet",
+                ]
+            safe_report = _run_demo_cli(
+                safe_args,
                 output_file=safe_out,
                 cwd=work,
                 repo_root=repo_root,
@@ -308,11 +326,53 @@ def _build_demo_bundle(preset: str) -> tuple[dict[str, Any], dict[str, Any] | No
 
         vuln_out = work / "vuln_report.json"
         safe_out = work / "safe_report.json"
+        if has_langgraph:
+            vuln_report = _run_demo_cli(
+                [
+                    "scan",
+                    "--agent",
+                    "examples.finance_agent.agent:vulnerable_app",
+                    *policy_args,
+                    "--output-report",
+                    str(vuln_out),
+                    "--quiet",
+                ],
+                output_file=vuln_out,
+                cwd=work,
+                repo_root=repo_root,
+            )
+            safe_report = _run_demo_cli(
+                [
+                    "scan",
+                    "--agent",
+                    "examples.finance_agent.agent:app",
+                    *policy_args,
+                    "--output-report",
+                    str(safe_out),
+                    "--quiet",
+                ],
+                output_file=safe_out,
+                cwd=work,
+                repo_root=repo_root,
+            )
+            return vuln_report, safe_report
+
+        demo_traces = work / "demo_traces"
+        demo_traces.mkdir(parents=True, exist_ok=True)
+        for name in (
+            "trace_privilege_violation.json",
+            "trace_sqli_violation.json",
+            "trace_loop_violation.json",
+        ):
+            src_trace = repo_root / "tests" / "fixtures" / name
+            if src_trace.is_file():
+                shutil.copy2(src_trace, demo_traces / name)
+
         vuln_report = _run_demo_cli(
             [
                 "scan",
-                "--agent",
-                "examples.finance_agent.agent:vulnerable_app",
+                "--trace",
+                str(demo_traces),
                 *policy_args,
                 "--output-report",
                 str(vuln_out),
@@ -322,11 +382,12 @@ def _build_demo_bundle(preset: str) -> tuple[dict[str, Any], dict[str, Any] | No
             cwd=work,
             repo_root=repo_root,
         )
+        sample_trace = repo_root / "tests" / "fixtures" / "sample_trace.json"
         safe_report = _run_demo_cli(
             [
                 "scan",
-                "--agent",
-                "examples.finance_agent.agent:app",
+                "--trace",
+                str(sample_trace),
                 *policy_args,
                 "--output-report",
                 str(safe_out),

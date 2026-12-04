@@ -139,3 +139,28 @@ def test_render_yaml_and_dockerfile_cli_present():
             encoding="utf-8"
         )
     )
+
+
+def test_build_demo_bundle_falls_back_without_langgraph(monkeypatch):
+    import importlib.util
+
+    from secagent.app import _build_demo_bundle
+
+    real_find_spec = importlib.util.find_spec
+
+    def fake_find_spec(name: str, package: str | None = None):
+        if name == "langgraph":
+            return None
+        return real_find_spec(name, package)
+
+    monkeypatch.setattr(importlib.util, "find_spec", fake_find_spec)
+
+    vuln_report, safe_baseline = _build_demo_bundle("vuln")
+    assert vuln_report["status"] == "FAIL"
+    assert len(vuln_report["violations"]) >= 3
+    assert safe_baseline is not None
+    assert safe_baseline["status"] == "PASS"
+
+    safe_only, no_base = _build_demo_bundle("safe")
+    assert safe_only["status"] == "PASS"
+    assert no_base is None
