@@ -6,7 +6,11 @@ import argparse
 import copy
 import inspect
 import json
+import os
 import re
+import subprocess
+import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -178,6 +182,220 @@ def diff_violations(
 
 
 _CACHED_JSON_READER: Any = None
+_CACHED_DEMO_LOADER: Any = None
+
+_DEMO_PRESETS: dict[str, str] = {
+    "vuln": "Vulnerable vs Safe",
+    "safe": "Compliant Agent",
+    "mcp": "MCP Supply Chain",
+    "otlp": "OTLP Trace",
+}
+
+
+def _repo_root() -> Path:
+    return Path(__file__).resolve().parents[2]
+
+
+def _report_flag_explicit(argv: list[str] | None) -> bool:
+    tokens = sys.argv[1:] if argv is None else argv
+    return any(tok == "--report" or tok == "-r" or tok.startswith("--report=") for tok in tokens)
+
+
+def _get_live_cli_url() -> str | None:
+    env_url = os.environ.get("SECAGENT_CLI_URL", "").strip()
+    if env_url.startswith(("https://", "http://")):
+        return env_url.rstrip("/")
+    try:
+        import streamlit as st
+
+        secret_val = str(st.secrets.get("SECAGENT_CLI_URL") or "").strip()
+        if secret_val.startswith(("https://", "http://")):
+            return secret_val.rstrip("/")
+    except Exception:
+        pass
+    return None
+
+
+def _run_demo_cli(
+    cli_args: list[str],
+    *,
+    output_file: Path,
+    cwd: Path,
+    repo_root: Path,
+) -> dict[str, Any]:
+    env = os.environ.copy()
+    existing_pp = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = os.pathsep.join(
+        p for p in (str(repo_root / "src"), str(repo_root), existing_pp) if p
+    )
+    subprocess.run(
+        [sys.executable, "-m", "secagent.cli", *cli_args],
+        cwd=str(cwd),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    if not output_file.is_file():
+        raise FileNotFoundError(f"Demo scan did not produce {output_file.name}")
+    data = json.loads(output_file.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError(f"Expected JSON object in {output_file.name}")
+    return data
+
+
+def _build_demo_bundle(preset: str) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    repo_root = _repo_root()
+    policies_path = repo_root / "policies" / "security_rules.yaml"
+    with tempfile.TemporaryDirectory(prefix="secagent_st_demo_") as tmp:
+        work = Path(tmp)
+        policy_args = ["--policies", str(policies_path)] if policies_path.is_file() else []
+
+        if preset == "safe":
+            safe_out = work / "safe_report.json"
+            safe_report = _run_demo_cli(
+                [
+                    "scan",
+                    "--agent",
+                    "examples.finance_agent.agent:app",
+                    *policy_args,
+                    "--output-report",
+                    str(safe_out),
+                    "--quiet",
+                ],
+                output_file=safe_out,
+                cwd=work,
+                repo_root=repo_root,
+            )
+            return safe_report, None
+
+        if preset == "mcp":
+            mcp_out = work / "mcp_report.json"
+            manifest = repo_root / "tests" / "fixtures" / "mcp" / "sample_mcp_manifest.json"
+            mcp_report = _run_demo_cli(
+                [
+                    "scan-mcp",
+                    str(manifest),
+                    *policy_args,
+                    "--output-report",
+                    str(mcp_out),
+                ],
+                output_file=mcp_out,
+                cwd=work,
+                repo_root=repo_root,
+            )
+            return mcp_report, None
+
+        if preset == "otlp":
+            otlp_out = work / "otlp_report.json"
+            trace_file = repo_root / "tests" / "fixtures" / "otlp" / "sample_otlp_trace.json"
+            otlp_report = _run_demo_cli(
+                [
+                    "scan",
+                    "--trace",
+                    str(trace_file),
+                    *policy_args,
+                    "--output-report",
+                    str(otlp_out),
+                    "--quiet",
+                ],
+                output_file=otlp_out,
+                cwd=work,
+                repo_root=repo_root,
+            )
+            return otlp_report, None
+
+        vuln_out = work / "vuln_report.json"
+        safe_out = work / "safe_report.json"
+        vuln_report = _run_demo_cli(
+            [
+                "scan",
+                "--agent",
+                "examples.finance_agent.agent:vulnerable_app",
+                *policy_args,
+                "--output-report",
+                str(vuln_out),
+                "--quiet",
+            ],
+            output_file=vuln_out,
+            cwd=work,
+            repo_root=repo_root,
+        )
+        safe_report = _run_demo_cli(
+            [
+                "scan",
+                "--agent",
+                "examples.finance_agent.agent:app",
+                *policy_args,
+                "--output-report",
+                str(safe_out),
+                "--quiet",
+            ],
+            output_file=safe_out,
+            cwd=work,
+            repo_root=repo_root,
+        )
+        return vuln_report, safe_report
+
+
+def _get_cached_demo_loader() -> Any:
+    global _CACHED_DEMO_LOADER
+    if _CACHED_DEMO_LOADER is None:
+        import streamlit as st
+
+        _CACHED_DEMO_LOADER = st.cache_data(ttl=3600, max_entries=8, show_spinner=False)(
+            _build_demo_bundle
+        )
+    return _CACHED_DEMO_LOADER
+
+
+def load_demo_bundle(preset: str) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    """Generate and cache a built-in demo report (and optional baseline) for ``preset``."""
+    normalized = preset if preset in _DEMO_PRESETS else "vuln"
+    try:
+        loader = _get_cached_demo_loader()
+        report, baseline = loader(normalized)
+        return copy.deepcopy(report), copy.deepcopy(baseline) if baseline is not None else None
+    except Exception:
+        return _build_demo_bundle(normalized)
+
+
+def _render_live_cli_tab(cli_url: str | None) -> None:
+    import streamlit as st
+
+    st.markdown("#### Interactive SecAgent Rich CLI")
+    if cli_url:
+        st.caption(
+            "Run live `secagent` commands in the browser PTY below (`1`–`4` shortcuts or any "
+            "`secagent` subcommand) to see the full Rich terminal UI and progress bars."
+        )
+        link_icon = _opt_kwargs(st.link_button, icon=":material/open_in_new:")
+        st.link_button("Open full-screen terminal", cli_url, **link_icon)
+        if hasattr(st, "iframe"):
+            st.iframe(
+                cli_url,
+                height=620,
+                width="stretch",
+                alt="SecAgent live interactive Rich CLI terminal",
+            )
+        else:
+            import streamlit.components.v1 as components
+
+            components.iframe(cli_url, height=620, scrolling=True)
+        return
+
+    st.caption(
+        "Connect a live `ttyd` CLI service (deployed via `Dockerfile.cli` / `render.yaml`) by "
+        "setting `SECAGENT_CLI_URL` in your environment or Streamlit Secrets."
+    )
+    st.code(
+        "# Quick local Rich CLI commands:\n"
+        "secagent\n"
+        "secagent scan --agent examples.finance_agent.agent:vulnerable_app\n"
+        "secagent scan-mcp tests/fixtures/mcp/sample_mcp_manifest.json",
+        language="bash",
+    )
 
 
 def _read_json_file(path_str: str, _mtime_ns: int) -> dict[str, Any]:
@@ -689,13 +907,17 @@ def render_dashboard(
     first_tab_label = (
         "MCP Tools & Pins" if (is_mcp and not traces) else "Trace Waterfall & Inspector"
     )
-    tab_trace, tab_violations, tab_diff = st.tabs(
+    tab_trace, tab_violations, tab_diff, tab_cli = st.tabs(
         [
             first_tab_label,
             f"Violations & OWASP ({len(violations)})",
             "Baseline Diff",
+            "Live Rich CLI",
         ]
     )
+
+    with tab_cli:
+        _render_live_cli_tab(_get_live_cli_url())
 
     with tab_diff:
         if baseline_report is not None:
@@ -1118,11 +1340,30 @@ def main(argv: list[str] | None = None) -> None:
     )
 
     args = parse_app_args(argv)
+    report_explicit = _report_flag_explicit(argv)
+    cli_url = _get_live_cli_url()
+    preset_from_query: str | None = None
+    try:
+        raw_preset = str(st.query_params.get("preset") or "").strip().lower()
+        if raw_preset in _DEMO_PRESETS:
+            preset_from_query = raw_preset
+    except Exception:
+        preset_from_query = None
+
     uploaded_report = None
     uploaded_trace = None
     uploaded_baseline = None
+    selected_preset = preset_from_query or "vuln"
     with st.sidebar:
         st.header(":material/shield: Audit Inputs")
+        if cli_url:
+            cli_icon = _opt_kwargs(st.link_button, icon=":material/terminal:")
+            st.link_button(
+                "Open Live Rich CLI",
+                cli_url,
+                **cli_icon,
+                **_stretch_kwargs(st.link_button),
+            )
         report_input = st.text_input("Report JSON path", value=str(args.report))
         if report_input.strip():
             st.caption(f"File: `{Path(report_input.strip()).name}`")
@@ -1144,17 +1385,48 @@ def main(argv: list[str] | None = None) -> None:
             )
 
     report_path = Path(report_input) if report_input.strip() else args.report
-    try:
-        if uploaded_report is not None:
-            report = json.loads(uploaded_report.getvalue().decode("utf-8"))
-            if not isinstance(report, dict):
-                raise ValueError(f"Expected JSON object, got {type(report).__name__}")
-        else:
-            report = load_json_document(report_path)
-    except (FileNotFoundError, ValueError, json.JSONDecodeError) as exc:
-        st.title("SecAgent Security Audit Dashboard")
-        st.error(f"Could not load report `{report_path}`: {exc}")
-        return
+    use_demo_mode = uploaded_report is None and (
+        preset_from_query is not None
+        or (not report_explicit and report_path == Path("report.json") and not report_path.is_file())
+    )
+    demo_baseline: dict[str, Any] | None = None
+    if use_demo_mode:
+        with st.sidebar:
+            if hasattr(st, "pills"):
+                chosen = st.pills(
+                    "Demo preset",
+                    options=list(_DEMO_PRESETS.keys()),
+                    default=selected_preset,
+                    format_func=lambda k: _DEMO_PRESETS[k],
+                )
+                if chosen in _DEMO_PRESETS:
+                    selected_preset = chosen
+            else:
+                selected_preset = st.radio(
+                    "Demo preset",
+                    options=list(_DEMO_PRESETS.keys()),
+                    index=list(_DEMO_PRESETS.keys()).index(selected_preset),
+                    format_func=lambda k: _DEMO_PRESETS[k],
+                )
+        try:
+            with st.spinner(f"Running SecAgent demo preset ({_DEMO_PRESETS[selected_preset]})..."):
+                report, demo_baseline = load_demo_bundle(selected_preset)
+        except Exception as exc:
+            st.title("SecAgent Security Audit Dashboard")
+            st.error(f"Could not generate demo preset `{selected_preset}`: {exc}")
+            return
+    else:
+        try:
+            if uploaded_report is not None:
+                report = json.loads(uploaded_report.getvalue().decode("utf-8"))
+                if not isinstance(report, dict):
+                    raise ValueError(f"Expected JSON object, got {type(report).__name__}")
+            else:
+                report = load_json_document(report_path)
+        except (FileNotFoundError, ValueError, json.JSONDecodeError) as exc:
+            st.title("SecAgent Security Audit Dashboard")
+            st.error(f"Could not load report `{report_path}`: {exc}")
+            return
 
     explicit_trace: dict[str, Any] | None = None
     if uploaded_trace is not None:
@@ -1176,7 +1448,7 @@ def main(argv: list[str] | None = None) -> None:
             st.error(f"Could not load trace `{trace_path}`: {exc}")
             return
 
-    baseline_report: dict[str, Any] | None = None
+    baseline_report: dict[str, Any] | None = demo_baseline
     if uploaded_baseline is not None:
         try:
             loaded_base = json.loads(uploaded_baseline.getvalue().decode("utf-8"))
@@ -1199,7 +1471,7 @@ def main(argv: list[str] | None = None) -> None:
     traces = extract_traces(
         report,
         explicit_trace=explicit_trace,
-        base_dir=None if uploaded_report is not None else report_path.parent,
+        base_dir=None if (uploaded_report is not None or use_demo_mode) else report_path.parent,
     )
 
     discovered_types: list[str] = []

@@ -1,0 +1,42 @@
+FROM python:3.12-slim
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONUNBUFFERED=1 \
+    TERM=xterm-256color \
+    COLORTERM=truecolor \
+    PORT=10000
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    curl \
+    tini \
+    && arch="$(uname -m)" \
+    && curl -fsSLo /usr/local/bin/ttyd "https://github.com/tsl0922/ttyd/releases/latest/download/ttyd.${arch}" \
+    && chmod +x /usr/local/bin/ttyd \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/uv
+
+WORKDIR /app
+
+COPY pyproject.toml uv.lock README.md LICENSE ./
+COPY src ./src
+COPY policies ./policies
+COPY schemas ./schemas
+COPY scenarios ./scenarios
+COPY examples ./examples
+COPY tests/fixtures ./tests/fixtures
+COPY scripts/demo_shell.py ./scripts/demo_shell.py
+
+RUN uv sync --frozen --no-dev --extra langgraph \
+    && groupadd -g 10001 sandbox \
+    && useradd -u 10001 -g sandbox -m -s /usr/sbin/nologin sandbox
+
+ENV PATH="/app/.venv/bin:$PATH" \
+    PYTHONPATH="/app/src:/app"
+
+USER sandbox
+EXPOSE 10000
+
+ENTRYPOINT ["/usr/bin/tini", "--"]
+CMD ["sh", "-c", "exec ttyd -p ${PORT:-10000} -W -m 5 -t disableReconnect=true -t fontSize=14 -t 'theme={\"background\":\"#0e1117\",\"foreground\":\"#e6edf3\",\"cursor\":\"#38bdf8\"}' python3 /app/scripts/demo_shell.py"]
