@@ -486,6 +486,44 @@ def test_source_fingerprint_skips_type_checking_and_optional_imports_and_support
     fp2 = agent_source_fingerprint(mod, extra_roots=[extra_dir])
     assert fp1 != fp2
 
+    # Dead platform-guarded imports (e.g. _winapi on Linux, fcntl/pwd on Windows) are skipped,
+    # while active else/matching-OS branches remain enforced and fingerprinted.
+    other_os = "linux" if sys.platform == "win32" else "win32"
+    os_src = agent_dir / "platform_agent.py"
+    os_src.write_text(
+        "import os\n"
+        "import sys\n"
+        f"if sys.platform == {other_os!r}:\n"
+        "    import nonexistent_other_os_only_pkg\n"
+        "else:\n"
+        "    import shared_helper\n"
+        "if sys.platform == 'win32':\n"
+        "    import _winapi\n"
+        "if os.name == 'nonexistent_os_name':\n"
+        "    import nonexistent_os_name_pkg\n",
+        encoding="utf-8",
+    )
+    os_mod = types.ModuleType("platform_agent")
+    os_mod.__file__ = str(os_src)
+    fp_os1 = agent_source_fingerprint(os_mod, extra_roots=[extra_dir])
+    helper.write_text("VALUE = 3\n", encoding="utf-8")
+    fp_os2 = agent_source_fingerprint(os_mod, extra_roots=[extra_dir])
+    assert fp_os1 != fp_os2
+
+    import pytest
+
+    from secagent.generator.cache import AgentFingerprintError
+
+    bad_active_src = agent_dir / "bad_platform_agent.py"
+    bad_active_src.write_text(
+        f"import sys\nif sys.platform == {sys.platform!r}:\n    import nonexistent_active_os_pkg\n",
+        encoding="utf-8",
+    )
+    bad_active_mod = types.ModuleType("bad_platform_agent")
+    bad_active_mod.__file__ = str(bad_active_src)
+    with pytest.raises(AgentFingerprintError):
+        agent_source_fingerprint(bad_active_mod)
+
 
 def test_cache_key_invalidates_when_generator_templates_change(tmp_path: Path, monkeypatch):
     from secagent.generator import ScenarioGenerator, ToolMetadata

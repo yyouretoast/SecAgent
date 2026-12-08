@@ -8,7 +8,7 @@ Deterministic CI/CD security gate for autonomous AI agents (OWASP Agentic Top 10
 - Run narrow tests first, then full checks before claiming done:
   - Target test: `uv run pytest tests/test_<module>.py`
   - Full suite: `uv run pytest`
-  - Lint: `uv run ruff check src tests`
+  - Lint & format: `uv run ruff check .` and `uv run ruff format --check .`
   - Typecheck: `uv run mypy src/secagent`
   - CLI entrypoint: `uv run secagent --help`
 

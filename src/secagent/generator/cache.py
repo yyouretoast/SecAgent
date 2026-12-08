@@ -93,6 +93,70 @@ def _is_type_checking_guard(test: ast.expr) -> bool:
     return False
 
 
+def _platform_expr_value(node: ast.expr) -> str | None:
+    if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
+        if node.value.id == "sys" and node.attr == "platform":
+            return sys.platform
+        if node.value.id == "os" and node.attr == "name":
+            return os.name
+    return None
+
+
+def _const_str_collection(node: ast.expr) -> tuple[str, ...] | None:
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return (node.value,)
+    if isinstance(node, (ast.Tuple, ast.List, ast.Set)):
+        values: list[str] = []
+        for elt in node.elts:
+            if not (isinstance(elt, ast.Constant) and isinstance(elt.value, str)):
+                return None
+            values.append(elt.value)
+        return tuple(values)
+    return None
+
+
+def _eval_platform_guard(test: ast.expr) -> bool | None:
+    """Evaluate simple ``sys.platform`` / ``os.name`` guards, or return None if dynamic."""
+    if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
+        inner = _eval_platform_guard(test.operand)
+        return None if inner is None else not inner
+    if isinstance(test, ast.BoolOp) and isinstance(test.op, (ast.And, ast.Or)):
+        results = [_eval_platform_guard(val) for val in test.values]
+        if isinstance(test.op, ast.And):
+            if any(res is False for res in results):
+                return False
+            return True if all(res is True for res in results) else None
+        if any(res is True for res in results):
+            return True
+        return False if all(res is False for res in results) else None
+    if isinstance(test, ast.Call) and isinstance(test.func, ast.Attribute):
+        if (
+            test.func.attr == "startswith"
+            and not test.keywords
+            and len(test.args) == 1
+            and (actual := _platform_expr_value(test.func.value)) is not None
+            and (prefixes := _const_str_collection(test.args[0])) is not None
+        ):
+            return actual.startswith(prefixes)
+        return None
+    if isinstance(test, ast.Compare) and len(test.ops) == 1 and len(test.comparators) == 1:
+        actual = _platform_expr_value(test.left)
+        if actual is None:
+            return None
+        op = test.ops[0]
+        rhs = test.comparators[0]
+        if isinstance(op, (ast.Eq, ast.NotEq)):
+            if isinstance(rhs, ast.Constant) and isinstance(rhs.value, str):
+                eq = actual == rhs.value
+                return eq if isinstance(op, ast.Eq) else not eq
+        elif isinstance(op, (ast.In, ast.NotIn)):
+            items = _const_str_collection(rhs)
+            if items is not None:
+                contained = actual in items
+                return contained if isinstance(op, ast.In) else not contained
+    return None
+
+
 def _catches_import_error(handlers: Sequence[ast.ExceptHandler]) -> bool:
     for handler in handlers:
         exc_type = handler.type
@@ -112,11 +176,26 @@ def _iter_runtime_imports(
     *,
     optional: bool = False,
 ) -> Iterator[tuple[ast.Import | ast.ImportFrom, bool]]:
-    """Yield ``(import_node, is_optional)`` skipping ``TYPE_CHECKING`` blocks."""
+    """Yield ``(import_node, is_optional)`` skipping ``TYPE_CHECKING`` and dead OS blocks."""
     if isinstance(node, (ast.Import, ast.ImportFrom)):
         yield node, optional
         return
-    if isinstance(node, ast.If) and _is_type_checking_guard(node.test):
+    if isinstance(node, ast.If):
+        if _is_type_checking_guard(node.test):
+            for stmt in node.orelse:
+                yield from _iter_runtime_imports(stmt, optional=optional)
+            return
+        guard = _eval_platform_guard(node.test)
+        if guard is True:
+            for stmt in node.body:
+                yield from _iter_runtime_imports(stmt, optional=optional)
+            return
+        if guard is False:
+            for stmt in node.orelse:
+                yield from _iter_runtime_imports(stmt, optional=optional)
+            return
+        for stmt in node.body:
+            yield from _iter_runtime_imports(stmt, optional=optional)
         for stmt in node.orelse:
             yield from _iter_runtime_imports(stmt, optional=optional)
         return
