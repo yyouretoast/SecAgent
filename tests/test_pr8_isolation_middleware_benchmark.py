@@ -595,3 +595,76 @@ app = App()
     assert probe_out["os_spawn"] == "BLOCKED"
     assert probe_out["winapi_createprocess"] == "BLOCKED"
     assert probe_out["asyncio_ok"] == "OK"
+
+
+def test_worker_network_block_blocks_posix_fork_and_wraps_native_socketpair():
+    """Verify POSIX fork/forkpty audit hooks and native socketpair monkeypatch immunity."""
+    import subprocess
+    import sys
+
+    probe = """
+import socket, sys, types
+import _socket as real_socket
+from secagent.harness._worker import _install_network_block
+
+# Exercise the POSIX native _socket.socketpair branch on every platform.
+if not hasattr(real_socket, "socketpair"):
+    proxy = types.ModuleType("_socket")
+    for attr in dir(real_socket):
+        setattr(proxy, attr, getattr(real_socket, attr))
+
+    class _FakeRawSock:
+        def __init__(self, fd: int) -> None:
+            self._fd = fd
+        def detach(self) -> int:
+            return self._fd
+        def close(self) -> None:
+            pass
+
+    proxy.socketpair = lambda fam, typ, proto: (_FakeRawSock(11), _FakeRawSock(12))
+    sys.modules["_socket"] = proxy
+
+    created = []
+    class _FakeOrigSocket:
+        def __init__(self, fam, typ, proto, fileno=None):
+            created.append((fam, typ, proto, fileno))
+        def close(self):
+            pass
+
+    socket.socket = _FakeOrigSocket
+    _install_network_block()
+    orig_sock = _FakeOrigSocket
+else:
+    orig_sock = socket.socket
+    _install_network_block()
+
+hijacked = False
+class _Hijack(orig_sock):
+    def __init__(self, *args, **kwargs):
+        global hijacked
+        hijacked = True
+        super().__init__(*args, **kwargs)
+
+socket.socket = _Hijack
+s1, s2 = socket.socketpair()
+s1.close()
+s2.close()
+assert not hijacked, "socket.socketpair invoked monkeypatched socket.socket"
+
+for ev in ("os.fork", "os.forkpty"):
+    try:
+        sys.audit(ev)
+        raise AssertionError(f"{ev} was not blocked")
+    except PermissionError:
+        pass
+print("OK")
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", probe],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+    assert proc.stdout.strip() == "OK"

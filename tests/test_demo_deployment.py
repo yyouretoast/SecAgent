@@ -89,7 +89,9 @@ def test_validate_secagent_args_resolves_builtin_mcp_fixture(tmp_path: Path):
     assert res.ok
     assert res.subcommand == "scan-mcp"
     assert res.preset_hint == "mcp"
-    expected_manifest = str((ROOT_DIR / "tests" / "fixtures" / "mcp" / "sample_mcp_manifest.json").resolve())
+    expected_manifest = str(
+        (ROOT_DIR / "tests" / "fixtures" / "mcp" / "sample_mcp_manifest.json").resolve()
+    )
     assert expected_manifest in res.args
 
 

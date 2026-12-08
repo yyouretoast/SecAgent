@@ -873,7 +873,9 @@ def render_dashboard(
     with title_col:
         st.title("SecAgent Security Audit Dashboard")
     with dl_col:
-        dl_icon = _opt_kwargs(st.download_button, icon=":material/download:", help="Download report.json")
+        dl_icon = _opt_kwargs(
+            st.download_button, icon=":material/download:", help="Download report.json"
+        )
         st.download_button(
             "JSON",
             data=json.dumps(report, indent=2),
@@ -1459,7 +1461,9 @@ def main(argv: list[str] | None = None) -> None:
     report_path = Path(report_input) if report_input.strip() else args.report
     use_demo_mode = uploaded_report is None and (
         preset_from_query is not None
-        or (not report_explicit and report_path == Path("report.json") and not report_path.is_file())
+        or (
+            not report_explicit and report_path == Path("report.json") and not report_path.is_file()
+        )
     )
     demo_baseline: dict[str, Any] | None = None
     if use_demo_mode:

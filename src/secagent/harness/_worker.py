@@ -34,7 +34,8 @@ def _install_network_block() -> None:
     localhost_v6 = getattr(socket, "_LOCALHOST_V6", "::1")
     state = threading.local()
 
-    if not hasattr(_socket, "socketpair") and callable(getattr(socket, "socketpair", None)):
+    raw_socketpair: Any = getattr(_socket, "socketpair", None)
+    if not callable(raw_socketpair) and callable(getattr(socket, "socketpair", None)):
 
         def _guarded_socketpair(
             family: int = af_inet, type: int = sock_stream, proto: int = 0
@@ -93,6 +94,29 @@ def _install_network_block() -> None:
             return (ssock, csock)
 
         setattr(socket, "socketpair", _guarded_socketpair)
+    elif callable(raw_socketpair):
+        default_family: int = getattr(socket, "AF_UNIX", af_inet)
+
+        def _native_socketpair(
+            family: int | None = None, type: int = sock_stream, proto: int = 0
+        ) -> tuple[socket.socket, socket.socket]:
+            fam = default_family if family is None else family
+            a, b = raw_socketpair(fam, type, proto)
+            try:
+                sa = orig_socket(fam, type, proto, a.detach())
+            except BaseException:
+                a.close()
+                b.close()
+                raise
+            try:
+                sb = orig_socket(fam, type, proto, b.detach())
+            except BaseException:
+                sa.close()
+                b.close()
+                raise
+            return (sa, sb)
+
+        setattr(socket, "socketpair", _native_socketpair)
 
     blocked_events = frozenset(
         {
@@ -105,6 +129,8 @@ def _install_network_block() -> None:
             "socket.getnameinfo",
             "subprocess.Popen",
             "os.system",
+            "os.fork",
+            "os.forkpty",
             "os.posix_spawn",
             "os.spawn",
             "os.exec",
