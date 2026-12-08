@@ -2,15 +2,34 @@
 
 from __future__ import annotations
 
-from typing import Any, Literal
+from collections.abc import Mapping
+from typing import Any, Literal, get_origin
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from secagent.maestro.taxonomy import MAESTRO_LAYERS, MaestroLayer
+from secagent.maestro.taxonomy import (
+    MAESTRO_AGENTIC_FACTORS,
+    MAESTRO_LAYERS,
+    MaestroAgenticFactor,
+    MaestroLayer,
+)
 
 
 class _MaestroModel(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _json_arrays_for_tuple_fields(cls, value: Any) -> Any:
+        """Accept JSON arrays for strictly typed immutable tuple fields."""
+
+        if not isinstance(value, Mapping):
+            return value
+        converted = dict(value)
+        for name, field in cls.model_fields.items():
+            if get_origin(field.annotation) is tuple and isinstance(converted.get(name), list):
+                converted[name] = tuple(converted[name])
+        return converted
 
 
 class MaestroTool(_MaestroModel):
@@ -60,6 +79,7 @@ class MaestroFinding(_MaestroModel):
     affected_tools: tuple[str, ...] = ()
     attack_path: tuple[str, ...] = ()
     recommended_controls: tuple[str, ...] = ()
+    agentic_factors: tuple[MaestroAgenticFactor, ...] = ()
 
 
 class MaestroThreatReport(_MaestroModel):
@@ -67,14 +87,31 @@ class MaestroThreatReport(_MaestroModel):
 
     schema_version: str = "1.0"
     request_sha256: str = Field(min_length=1)
+    traditional_threats: tuple[MaestroFinding, ...] = ()
+    agentic_threats: tuple[MaestroFinding, ...] = ()
+    # Compatibility envelope for callers that do not need the category split.
     findings: tuple[MaestroFinding, ...] = ()
     summary: str = ""
     model: str = Field(min_length=1)
     prompt_version: str = Field(min_length=1)
 
+    @property
+    def all_findings(self) -> tuple[MaestroFinding, ...]:
+        """Return findings in deterministic report order."""
+
+        return self.traditional_threats + self.agentic_threats + self.findings
+
+    @property
+    def agentic_factors(self) -> tuple[MaestroAgenticFactor, ...]:
+        """Return distinct factors represented in the agentic findings."""
+
+        factors = {factor for finding in self.agentic_threats for factor in finding.agentic_factors}
+        return tuple(factor for factor in MAESTRO_AGENTIC_FACTORS if factor in factors)
+
 
 __all__ = [
     "MaestroAgent",
+    "MaestroAgenticFactor",
     "MaestroEdge",
     "MaestroFinding",
     "MaestroRequest",

@@ -10,8 +10,10 @@ from secagent.maestro.models import (
     MaestroTool,
 )
 from secagent.maestro.taxonomy import (
+    MAESTRO_AGENTIC_FACTORS,
     MAESTRO_LAYER_NAMES,
     MAESTRO_LAYERS,
+    MaestroAgenticFactor,
     MaestroLayer,
     layer_name,
     validate_layer,
@@ -20,7 +22,9 @@ from secagent.maestro.taxonomy import (
 __all__ = [
     "MAESTRO_LAYERS",
     "MAESTRO_LAYER_NAMES",
+    "MAESTRO_AGENTIC_FACTORS",
     "MaestroAgent",
+    "MaestroAgenticFactor",
     "MaestroEdge",
     "MaestroFinding",
     "MaestroLayer",

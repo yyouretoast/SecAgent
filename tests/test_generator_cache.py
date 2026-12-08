@@ -16,6 +16,7 @@ from secagent.generator.cache import (
     AgentFingerprintError,
     ScenarioCache,
     agent_source_fingerprint,
+    cache_provenance,
 )
 
 
@@ -44,6 +45,50 @@ def test_cache_key_distinguishes_generation_modes(tmp_path: Path):
     whole_suite = _key(cache, settings={"mode": "whole_suite", "scenarios_per_tool": 2})
     per_tool = _key(cache, settings={"mode": "per_tool", "scenarios_per_tool": 2})
     assert whole_suite != per_tool
+
+
+def test_cache_key_and_document_track_route_model_and_topology_provenance(tmp_path: Path):
+    cache = ScenarioCache(tmp_path)
+    topology = {"kind": "multi_agent", "signals": ["supervisor_delegation"]}
+    provenance = cache_provenance(
+        route="maestro",
+        model="threat-model",
+        payload_model="payload-model",
+        topology=topology,
+        prompt_schema_version="maestro-prompts-v1",
+    )
+    key = cache.key(
+        tools=[ToolMetadata("lookup")],
+        policy_overrides={},
+        seed=42,
+        settings={"mode": "per_tool"},
+        source_fingerprint="source-a",
+        route="maestro",
+        model="threat-model",
+        payload_model="payload-model",
+        topology=topology,
+        provenance=provenance,
+    )
+    data = [_valid_record_for_provenance()]
+    cache.save(key, data, provenance=provenance)
+
+    assert cache.load(key, provenance=provenance) == data
+    assert cache.load(key, provenance={**provenance, "model": "different"}) is None
+    assert (
+        cache.key(
+            tools=[ToolMetadata("lookup")],
+            policy_overrides={},
+            seed=42,
+            settings={"mode": "per_tool"},
+            source_fingerprint="source-a",
+            route="owasp",
+        )
+        != key
+    )
+
+
+def _valid_record_for_provenance() -> dict:
+    return GeneratedScenario("MAESTRO-001", "ASI03", "Title", "Desc", "lookup", "prompt").to_dict()
 
 
 def test_cache_key_preserves_tool_order(tmp_path: Path):

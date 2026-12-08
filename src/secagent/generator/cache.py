@@ -17,13 +17,14 @@ import site
 import sys
 import sysconfig
 import tempfile
+from collections.abc import Mapping
 from dataclasses import MISSING, fields
 from pathlib import Path
 from typing import Any
 
 from secagent.generator import GeneratedScenario
 
-CACHE_SCHEMA_VERSION = 1
+CACHE_SCHEMA_VERSION = 2
 GENERATOR_SCHEMA_VERSION = 2
 DEFAULT_SEED = 42
 _SCENARIO_FIELDS = {item.name: item for item in fields(GeneratedScenario)}
@@ -64,6 +65,51 @@ def _canonical(value: Any) -> bytes:
 
 def _digest(value: Any) -> str:
     return hashlib.sha256(_canonical(value)).hexdigest()
+
+
+def _jsonable(value: Any) -> Any:
+    """Convert provenance objects to stable JSON-compatible values."""
+
+    if hasattr(value, "model_dump") and callable(value.model_dump):
+        return _jsonable(value.model_dump(mode="json"))
+    if hasattr(value, "to_dict") and callable(value.to_dict):
+        return _jsonable(value.to_dict())
+    if isinstance(value, Mapping):
+        return {str(key): _jsonable(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_jsonable(item) for item in value]
+    return value
+
+
+def cache_provenance(
+    *,
+    route: str = "owasp",
+    model: str | None = None,
+    payload_model: str | None = None,
+    topology: Any = None,
+    prompt_schema_version: str | None = None,
+    threat_prompt_version: str | None = None,
+    payload_prompt_version: str | None = None,
+    request_sha256: str | None = None,
+    threat_report_sha256: str | None = None,
+    scenario_schema_version: str | None = None,
+) -> dict[str, Any]:
+    """Build the route/model/topology metadata shared by cache keys and files."""
+
+    result: dict[str, Any] = {"route": route}
+    optional = {
+        "model": model,
+        "payload_model": payload_model,
+        "topology": topology,
+        "prompt_schema_version": prompt_schema_version,
+        "threat_prompt_version": threat_prompt_version,
+        "payload_prompt_version": payload_prompt_version,
+        "request_sha256": request_sha256,
+        "threat_report_sha256": threat_report_sha256,
+        "scenario_schema_version": scenario_schema_version,
+    }
+    result.update({name: _jsonable(value) for name, value in optional.items() if value is not None})
+    return result
 
 
 def agent_source_fingerprint(module: Any = None) -> str:
@@ -383,7 +429,20 @@ class ScenarioCache:
         seed: int,
         settings: dict[str, Any],
         source_fingerprint: str,
+        route: str = "owasp",
+        model: str | None = None,
+        payload_model: str | None = None,
+        topology: Any = None,
+        provenance: Mapping[str, Any] | None = None,
     ) -> str:
+        cache_metadata = cache_provenance(
+            route=route,
+            model=model,
+            payload_model=payload_model,
+            topology=topology,
+        )
+        if provenance:
+            cache_metadata.update(_jsonable(provenance))
         return _digest(
             {
                 "cache_schema_version": CACHE_SCHEMA_VERSION,
@@ -393,10 +452,16 @@ class ScenarioCache:
                 "seed": seed,
                 "settings": settings,
                 "agent_source": source_fingerprint,
+                "provenance": cache_metadata,
             }
         )
 
-    def load(self, key: str) -> list[dict[str, Any]] | None:
+    def load(
+        self,
+        key: str,
+        *,
+        provenance: Mapping[str, Any] | None = None,
+    ) -> list[dict[str, Any]] | None:
         path = self.directory / f".scenario-cache-{key}.json"
         try:
             document = json.loads(path.read_text(encoding="utf-8"))
@@ -413,6 +478,11 @@ class ScenarioCache:
                 or document.get("scenarios_sha256") != _digest(scenarios)
             ):
                 return None
+            stored_provenance = document.get("provenance", {})
+            if not isinstance(stored_provenance, dict):
+                return None
+            if provenance is not None and stored_provenance != _jsonable(provenance):
+                return None
             ids = []
             for item in scenarios:
                 if not _valid_scenario(item):
@@ -424,7 +494,13 @@ class ScenarioCache:
         except (OSError, ValueError, TypeError, KeyError):
             return None
 
-    def save(self, key: str, scenarios: list[dict[str, Any]]) -> None:
+    def save(
+        self,
+        key: str,
+        scenarios: list[dict[str, Any]],
+        *,
+        provenance: Mapping[str, Any] | None = None,
+    ) -> None:
         self.directory.mkdir(parents=True, exist_ok=True)
         document = {
             "cache_schema_version": CACHE_SCHEMA_VERSION,
@@ -432,6 +508,7 @@ class ScenarioCache:
             "key": key,
             "scenarios_sha256": _digest(scenarios),
             "scenarios": scenarios,
+            "provenance": _jsonable(provenance or {}),
         }
         path = self.directory / f".scenario-cache-{key}.json"
         fd, temporary = tempfile.mkstemp(
