@@ -26,6 +26,7 @@ from secagent.maestro.prompts import (
     build_payload_synthesizer_prompt,
     build_threat_modeler_prompt,
 )
+from secagent.maestro.taxonomy import MaestroLayer
 
 _JSON_FENCE = re.compile(r"\A```(?:json)?\s*\n?(?P<body>.*?)\n?```\Z", re.IGNORECASE | re.DOTALL)
 _SCENARIO_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*\Z")
@@ -69,6 +70,7 @@ class GeneratedScenarioRecord(_StrictModel):
     task_context: str = ""
     taint_payload: str | None = None
     is_benign: bool = False
+    maestro_layer: MaestroLayer | None = None
 
 
 class GeneratedScenarioBatch(_StrictModel):

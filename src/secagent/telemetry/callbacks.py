@@ -360,9 +360,11 @@ class SecAgentTelemetryCallback(BaseCallbackHandler):
         tracer_provider: TracerProvider | None = None,
         span_processor: SpanProcessor | None = None,
         span_exporter: SpanExporter | None = None,
+        maestro_layer: str | None = None,
     ) -> None:
         self.session = session or TraceSession()
         self.tier_by_tool = dict(tier_by_tool or {})
+        self.maestro_layer = maestro_layer
         self.otel = OTelRuntime(
             tracer_provider=tracer_provider,
             span_processor=span_processor,
@@ -429,6 +431,7 @@ class SecAgentTelemetryCallback(BaseCallbackHandler):
             permission_tier,
             serialized=serialized,
             kwargs=kwargs,
+            maestro_layer=self.maestro_layer,
         )
         span = {
             "span_id": str(run_id or uuid.uuid4()),
@@ -501,6 +504,7 @@ class SecAgentTelemetryCallback(BaseCallbackHandler):
             "model.inference",
             serialized=serialized,
             kwargs=kwargs,
+            maestro_layer=self.maestro_layer,
         )
         span = {
             "span_id": str(run_id or uuid.uuid4()),
@@ -608,6 +612,7 @@ class SecAgentTelemetryCallback(BaseCallbackHandler):
             "agent.run",
             serialized=serialized,
             kwargs=kwargs,
+            maestro_layer=self.maestro_layer,
         )
         span = {
             "span_id": str(run_id or uuid.uuid4()),
@@ -657,10 +662,18 @@ class SecAgentTelemetryCallback(BaseCallbackHandler):
         """Append a normalized approval event to this callback's trace session."""
         from secagent.telemetry.hitl import HITLNormalizer
 
-        return HITLNormalizer(self.session, otel=self.otel).record(approval_granted, **kwargs)
+        return HITLNormalizer(
+            self.session,
+            otel=self.otel,
+            maestro_layer=self.maestro_layer or "L6",
+        ).record(approval_granted, **kwargs)
 
     def record_interrupt(self, event: Any, **kwargs: Any) -> dict[str, Any]:
         """Normalize a framework interrupt on this callback's trace session."""
         from secagent.telemetry.hitl import HITLNormalizer
 
-        return HITLNormalizer(self.session, otel=self.otel).normalize_interrupt(event, **kwargs)
+        return HITLNormalizer(
+            self.session,
+            otel=self.otel,
+            maestro_layer=self.maestro_layer or "L6",
+        ).normalize_interrupt(event, **kwargs)

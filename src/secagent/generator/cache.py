@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any
 
 from secagent.generator import GeneratedScenario
+from secagent.maestro.taxonomy import MAESTRO_LAYERS
 
 CACHE_SCHEMA_VERSION = 2
 GENERATOR_SCHEMA_VERSION = 2
@@ -45,6 +46,10 @@ def _valid_scenario(item: Any) -> bool:
                 return False
             continue
         value = item[name]
+        if name == "maestro_layer":
+            if value is not None and value not in MAESTRO_LAYERS:
+                return False
+            continue
         expected = definition.type
         if expected is str and type(value) is not str:
             return False

@@ -21,10 +21,14 @@ class PolicyViolation:
     failure_action: Literal["BLOCK_PR", "WARN"]
     evidence: dict[str, Any]
     remediation: str
+    maestro_layer: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Return a JSON-serializable representation."""
-        return asdict(self)
+        record = asdict(self)
+        if self.maestro_layer is None:
+            record.pop("maestro_layer", None)
+        return record
 
 
 @dataclass(frozen=True, slots=True)

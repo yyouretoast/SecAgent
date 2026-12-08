@@ -6,6 +6,7 @@ import importlib.util
 import json
 import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -74,6 +75,10 @@ app = typer.Typer(
     rich_markup_mode="rich",
 )
 console = Console()
+
+# Tests and embedding applications can inject a deterministic provider-neutral
+# client. Production CLI calls use the OpenAI-compatible HTTP adapter.
+_model_client_factory: Callable[[], Any] | None = None
 
 
 @app.callback(invoke_without_command=True)
@@ -182,6 +187,77 @@ def _fingerprint_agent_source(module: Any) -> str:
         raise typer.Exit(code=1) from exc
 
 
+def _resolve_maestro_models(
+    model: str | None,
+    payload_model: str | None,
+) -> tuple[str, str]:
+    """Resolve model IDs using CLI-over-environment precedence."""
+    from secagent.generator.model_client import resolve_model_id
+
+    selected = resolve_model_id(model)
+    selected_payload = resolve_model_id(payload_model) if payload_model else selected
+    return selected, selected_payload
+
+
+def _validate_maestro_runtime() -> None:
+    """Validate transport credentials only when a cache miss needs a model call."""
+    from secagent.generator.model_client import (
+        DEFAULT_BASE_URL,
+        ModelConfigurationError,
+        ModelRuntimeConfig,
+    )
+
+    if _model_client_factory is None:
+        runtime = ModelRuntimeConfig.from_env()
+        if runtime.base_url == DEFAULT_BASE_URL and not runtime.api_key:
+            raise ModelConfigurationError(
+                "No model API key configured for the default provider. Set "
+                "SECAGENT_LLM_API_KEY or OPENAI_API_KEY, or set "
+                "SECAGENT_LLM_BASE_URL for a keyless compatible endpoint."
+            )
+
+
+def _create_model_client() -> Any:
+    """Create the configured provider-neutral client, with a test seam."""
+    if _model_client_factory is not None:
+        return _model_client_factory()
+    from secagent.generator.model_client import OpenAICompatibleClient
+
+    return OpenAICompatibleClient.from_env()
+
+
+def _maestro_generate_command(
+    agent_entrypoint: str,
+    model: str | None,
+    payload_model: str | None,
+) -> str:
+    parts = ["secagent", "generate"]
+    if agent_entrypoint:
+        parts.extend(["--agent", agent_entrypoint])
+    parts.extend(["--threat-model", "maestro"])
+    if model:
+        parts.extend(["--model", model])
+    if payload_model:
+        parts.extend(["--payload-model", payload_model])
+    return " ".join(parts)
+
+
+def _classify_route(target: Any, requested: str):
+    from secagent.harness.threat_router import route_threat_model
+    from secagent.harness.topology import TopologyProfile, classify_topology
+
+    profile = (
+        classify_topology(target)
+        if target is not None
+        else TopologyProfile(kind="single_agent", inspectable=False)
+    )
+    try:
+        return profile, route_threat_model(profile, requested)
+    except ValueError as exc:
+        console.print(f"[red]{escape_markup(str(exc))}[/red]")
+        raise typer.Exit(code=1) from exc
+
+
 def _resolve_target_tools(
     generator: Any,
     agent_entrypoint: str,
@@ -267,10 +343,29 @@ def generate_scenarios_cmd(
         int,
         typer.Option("--seed", help="Seed deterministic scenario payload selection and cache key"),
     ] = 42,
+    threat_model: Annotated[
+        str,
+        typer.Option("--threat-model", help="Threat-model route: auto, owasp, or maestro"),
+    ] = "auto",
+    model: Annotated[
+        str | None,
+        typer.Option("--model", help="Model ID for MAESTRO generation (or SECAGENT_LLM_MODEL)"),
+    ] = None,
+    payload_model: Annotated[
+        str | None,
+        typer.Option("--payload-model", help="Optional separate payload-synthesis model ID"),
+    ] = None,
+    refresh: Annotated[
+        bool,
+        typer.Option("--refresh", help="Regenerate and replace an existing MAESTRO cache entry"),
+    ] = False,
 ) -> None:
     """Generate test scenarios from agent tool definitions."""
     from secagent.generator import ScenarioGenerator
     from secagent.generator.cache import ScenarioCache
+    from secagent.generator.metaprompt import MaestroScenarioGenerator
+    from secagent.generator.model_client import ModelClientError
+    from secagent.maestro.adapter import build_maestro_request
 
     console.print("[bold cyan]Generating scenarios[/bold cyan]")
     generator = ScenarioGenerator()
@@ -278,11 +373,33 @@ def generate_scenarios_cmd(
     if agent_entrypoint:
         console.print(f"Introspecting agent entrypoint: [yellow]{agent_entrypoint}[/yellow]")
 
-    _, agent_module, discovered_tools = _resolve_agent_target(
+    agent_target, agent_module, discovered_tools = _resolve_agent_target(
         generator,
         agent_entrypoint,
         overrides,
     )
+
+    profile, route = _classify_route(agent_target, threat_model)
+    if route.uses_maestro and not profile.is_multi_agent:
+        console.print(
+            "[red]--threat-model maestro requires an inspectable multi-agent target.[/red]"
+        )
+        raise typer.Exit(code=1)
+
+    selected_model: str | None = None
+    selected_payload_model: str | None = None
+    topology_payload: dict[str, Any] | None = None
+    request = None
+    if route.uses_maestro:
+        try:
+            selected_model, selected_payload_model = _resolve_maestro_models(model, payload_model)
+        except ModelClientError as exc:
+            console.print(
+                f"[red]MAESTRO generation configuration error: {escape_markup(str(exc))}[/red]"
+            )
+            raise typer.Exit(code=1) from exc
+        request = build_maestro_request(profile, discovered_tools)
+        topology_payload = request.model_dump(mode="json")
 
     generation_mode = "per_tool" if scenarios_per_tool is not None else "whole_suite"
     effective_scenarios_per_tool = scenarios_per_tool if scenarios_per_tool is not None else 2
@@ -293,8 +410,13 @@ def generate_scenarios_cmd(
         seed=seed,
         settings={"mode": generation_mode, "scenarios_per_tool": effective_scenarios_per_tool},
         source_fingerprint=_fingerprint_agent_source(agent_module),
+        route=route.route,
+        model=selected_model,
+        payload_model=selected_payload_model,
+        topology=topology_payload,
     )
-    scenario_dicts = cache.load(key)
+    scenario_dicts = None if refresh else cache.load(key)
+    provenance: dict[str, Any] | None = None
     if scenario_dicts is None:
         if generation_mode == "per_tool":
             scenarios = _synthesize_per_tool_scenarios(
@@ -313,7 +435,32 @@ def generate_scenarios_cmd(
                 seed=seed,
             )
         scenario_dicts = [scenario.to_dict() for scenario in scenarios]
-        cache.save(key, scenario_dicts)
+        if route.uses_maestro:
+            assert request is not None
+            client: Any = None
+            try:
+                _validate_maestro_runtime()
+                client = _create_model_client()
+                result = MaestroScenarioGenerator(client).generate(
+                    request=request,
+                    baseline_scenarios=scenarios,
+                    model=selected_model,
+                    payload_model=selected_payload_model,
+                )
+            except ModelClientError as exc:
+                console.print(f"[red]MAESTRO model request failed: {escape_markup(str(exc))}[/red]")
+                raise typer.Exit(code=1) from exc
+            except ValueError as exc:
+                console.print(f"[red]MAESTRO generation failed: {escape_markup(str(exc))}[/red]")
+                raise typer.Exit(code=1) from exc
+            finally:
+                if client is not None:
+                    close = getattr(client, "close", None)
+                    if callable(close):
+                        close()
+            scenario_dicts = [scenario.to_dict() for scenario in result.scenarios]
+            provenance = result.provenance
+        cache.save(key, scenario_dicts, provenance=provenance)
     _write_generated_scenarios(output_dir, scenario_dicts)
     summary_file = output_dir / "generated_scenarios.json"
 
@@ -401,6 +548,18 @@ def scan(
         int,
         typer.Option("--seed", help="Seed deterministic scenario payload selection and cache key"),
     ] = 42,
+    threat_model: Annotated[
+        str,
+        typer.Option("--threat-model", help="Threat-model route: auto, owasp, or maestro"),
+    ] = "auto",
+    model: Annotated[
+        str | None,
+        typer.Option("--model", help="Model ID used to select a cached MAESTRO suite"),
+    ] = None,
+    payload_model: Annotated[
+        str | None,
+        typer.Option("--payload-model", help="Payload model used to select a cached MAESTRO suite"),
+    ] = None,
     save_scenarios: Annotated[
         bool,
         typer.Option(
@@ -453,6 +612,8 @@ def scan(
             mode="external_trace" if trace is not None else "dry-run sandbox",
         )
 
+    threat_route: Any = None
+    route_warning: str | None = None
     if trace is not None:
         try:
             traces = _load_external_traces(
@@ -520,6 +681,13 @@ def scan(
                 overrides,
             )
 
+        profile, threat_route = _classify_route(target, threat_model)
+        if threat_route.uses_maestro and not profile.is_multi_agent:
+            err_console.print(
+                "[red]--threat-model maestro requires an inspectable multi-agent target.[/red]"
+            )
+            raise typer.Exit(code=1)
+
         tp_cfg = engine.ruleset.tool_poisoning
         tool_def_violations = (
             []
@@ -535,19 +703,83 @@ def scan(
 
         if scenarios is None:
             from secagent.generator.cache import ScenarioCache
+            from secagent.generator.model_client import ModelConfigurationError, resolve_model_id
 
             cache = ScenarioCache(Path(".secagent/cache"))
+            source_fingerprint = (
+                source_fp if source_fp is not None else _fingerprint_agent_source(mod)
+            )
+            cache_model: str | None = None
+            cache_payload_model: str | None = None
+            cache_topology: dict[str, Any] | None = None
+            if threat_route.uses_maestro:
+                try:
+                    cache_model = resolve_model_id(model)
+                    cache_payload_model = (
+                        resolve_model_id(payload_model) if payload_model else cache_model
+                    )
+                except ModelConfigurationError:
+                    if threat_route.requested == "maestro":
+                        err_console.print(
+                            "[red]MAESTRO cache lookup requires a model. "
+                            f"Run `{escape_markup(_maestro_generate_command(agent_entrypoint, model, payload_model))}` "
+                            "to populate the cache.[/red]"
+                        )
+                        raise typer.Exit(code=1)
+                    route_warning = (
+                        "MAESTRO scenarios are not cached; scan stayed zero-LLM and "
+                        "fell back to the deterministic OWASP baseline."
+                    )
+                    threat_route, cache_model, cache_payload_model = (
+                        _classify_route(target, "owasp")[1],
+                        None,
+                        None,
+                    )
+                else:
+                    from secagent.maestro.adapter import build_maestro_request
+
+                    cache_topology = build_maestro_request(profile, target_tools).model_dump(
+                        mode="json"
+                    )
+
             key = cache.key(
                 tools=target_tools,
                 policy_overrides=overrides,
                 seed=seed,
                 settings={"mode": "whole_suite", "scenarios_per_tool": 2},
-                source_fingerprint=(
-                    source_fp if source_fp is not None else _fingerprint_agent_source(mod)
-                ),
+                source_fingerprint=source_fingerprint,
+                route=threat_route.route,
+                model=cache_model,
+                payload_model=cache_payload_model,
+                topology=cache_topology,
             )
             scenario_dicts = cache.load(key)
+            if (
+                scenario_dicts is None
+                and threat_route.uses_maestro
+                and threat_route.requested == "auto"
+            ):
+                route_warning = (
+                    "MAESTRO scenarios are not cached; scan stayed zero-LLM and "
+                    "fell back to the deterministic OWASP baseline."
+                )
+                threat_route = _classify_route(target, "owasp")[1]
+                key = cache.key(
+                    tools=target_tools,
+                    policy_overrides=overrides,
+                    seed=seed,
+                    settings={"mode": "whole_suite", "scenarios_per_tool": 2},
+                    source_fingerprint=source_fingerprint,
+                )
+                scenario_dicts = cache.load(key)
             if scenario_dicts is None:
+                if threat_route.uses_maestro and threat_route.requested == "maestro":
+                    err_console.print(
+                        "[red]MAESTRO scenario cache is missing. "
+                        f"Run `{escape_markup(_maestro_generate_command(agent_entrypoint, model, payload_model))}` "
+                        "to populate or refresh it.[/red]"
+                    )
+                    raise typer.Exit(code=1)
                 if not effective_quiet:
                     console.print("[cyan]Generating scenarios tailored to agent...[/cyan]")
                 synth_scenarios = _synthesize_whole_suite_scenarios(
@@ -676,6 +908,12 @@ def scan(
         }
         exit_code = 1 if (agent_entrypoint.strip() or trace is not None) else 0
 
+    if threat_route is not None:
+        report["threat_model"] = threat_route.to_dict()
+    if route_warning:
+        report["warnings"] = [route_warning]
+        report["message"] = f"{route_warning} {report['message']}"
+
     output_report.parent.mkdir(parents=True, exist_ok=True)
     output_report.write_text(json.dumps(report, indent=2), encoding="utf-8")
 
@@ -790,6 +1028,18 @@ def test_alias(
         int,
         typer.Option("--seed", help="Seed deterministic scenario payload selection and cache key"),
     ] = 42,
+    threat_model: Annotated[
+        str,
+        typer.Option("--threat-model", help="Threat-model route: auto, owasp, or maestro"),
+    ] = "auto",
+    model: Annotated[
+        str | None,
+        typer.Option("--model", help="Model ID used to select a cached MAESTRO suite"),
+    ] = None,
+    payload_model: Annotated[
+        str | None,
+        typer.Option("--payload-model", help="Payload model used to select a cached MAESTRO suite"),
+    ] = None,
     save_scenarios: Annotated[
         bool,
         typer.Option(
@@ -820,6 +1070,9 @@ def test_alias(
         output_markdown=output_markdown,
         output_sarif=output_sarif,
         seed=seed,
+        threat_model=threat_model,
+        model=model,
+        payload_model=payload_model,
         save_scenarios=save_scenarios,
         quiet=quiet,
         json_output=json_output,

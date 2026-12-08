@@ -44,6 +44,12 @@ def format_markdown_report(
         agent_name or _field(result, "agent", "default_fixture") or "default_fixture"
     )
     effective_scenarios = scenarios_evaluated or int(_field(result, "scenarios_evaluated", 0) or 0)
+    warnings = _field(result, "warnings", [])
+    warning_block = ""
+    if isinstance(warnings, (list, tuple)) and warnings:
+        warning_block = (
+            "\n".join(f"- **Route Warning**: {escape_cell(item)}" for item in warnings) + "\n"
+        )
 
     if status == "NOT_EVALUATED":
         return (
@@ -80,6 +86,7 @@ def format_markdown_report(
             f"- **Target Agent**: `{effective_agent}`\n"
             f"- **Scenarios Evaluated**: {effective_scenarios}\n"
             "- **Violations Detected**: 0\n"
+            f"{warning_block}"
             f"{cov_block}"
             "- **Status**: All invariant security policies satisfied.\n"
         )
@@ -109,6 +116,7 @@ def format_markdown_report(
         f"- **Scenarios Evaluated**: {effective_scenarios}\n"
         f"- **Violations Detected**: {len(sorted_violations)}\n"
         f"- **Severity Breakdown**: {severity_summary}\n"
+        f"{warning_block}"
         f"{cov_block}\n"
     )
 

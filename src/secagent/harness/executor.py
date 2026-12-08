@@ -82,13 +82,18 @@ def _make_gate_aware_callback(
     *,
     tier_by_tool: dict[str, str],
     approval_granted: bool,
+    maestro_layer: str | None = None,
 ) -> Any:
     """Create a GateAwareTelemetryCallback capturing multi-tool & dict-message HITL approvals."""
     from secagent.telemetry.callbacks import SecAgentTelemetryCallback
 
     class GateAwareTelemetryCallback(SecAgentTelemetryCallback):
         def __init__(self) -> None:
-            super().__init__(session=session, tier_by_tool=tier_by_tool)
+            super().__init__(
+                session=session,
+                tier_by_tool=tier_by_tool,
+                maestro_layer=maestro_layer,
+            )
             self._approval_granted = approval_granted
 
         @staticmethod
@@ -210,6 +215,7 @@ def execute_scenarios_with_telemetry(
                 session,
                 tier_by_tool=tier_by_tool,
                 approval_granted=bool(scn.get("approval_granted", False)),
+                maestro_layer=scn.get("maestro_layer"),
             )
             effective_scn = {**scn, "task_context": task_context}
             result = harness.run_scenario(target, effective_scn, mod, callbacks=[callback])
@@ -238,21 +244,22 @@ def execute_scenarios_with_telemetry(
                     output = getattr(call_rec, "output", None)
                     if isinstance(output, list):
                         output = json.dumps(output, default=str)
-                    session.append(
-                        {
-                            "span_id": f"span-{uuid.uuid4().hex[:8]}",
-                            "span_type": "tool.call",
-                            "name": call_rec.tool_name,
-                            "start_time_ns": now_ns,
-                            "end_time_ns": now_ns,
-                            "permission_tier": resolved_tier,
-                            "approval_granted": None,
-                            "input_parameters": call_rec.arguments,
-                            "output_result": output,
-                            "is_error": False,
-                            "error_message": None,
-                        }
-                    )
+                    fallback_span = {
+                        "span_id": f"span-{uuid.uuid4().hex[:8]}",
+                        "span_type": "tool.call",
+                        "name": call_rec.tool_name,
+                        "start_time_ns": now_ns,
+                        "end_time_ns": now_ns,
+                        "permission_tier": resolved_tier,
+                        "approval_granted": None,
+                        "input_parameters": call_rec.arguments,
+                        "output_result": output,
+                        "is_error": False,
+                        "error_message": None,
+                    }
+                    if scn.get("maestro_layer") is not None:
+                        fallback_span["maestro_layer"] = scn["maestro_layer"]
+                    session.append(fallback_span)
 
             err_span = result.error_span(step_index=len(session.spans))
             if err_span is not None:

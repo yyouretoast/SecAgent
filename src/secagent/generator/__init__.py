@@ -41,9 +41,15 @@ class GeneratedScenario:
     task_context: str = ""
     taint_payload: str | None = None
     is_benign: bool = False
+    maestro_layer: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        data = asdict(self)
+        # Keep legacy deterministic manifests byte-compatible when no MAESTRO
+        # route supplied a layer tag.
+        if data["maestro_layer"] is None:
+            data.pop("maestro_layer")
+        return data
 
 
 def _pick_seeded(items: list[str], seed: int, offset: int) -> str:

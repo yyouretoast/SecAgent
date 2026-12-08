@@ -135,7 +135,7 @@ class PolicyReporter:
             )
         )
 
-        return {
+        report = {
             "status": result.status,
             "agent": agent_name or "default_fixture",
             "scenarios_evaluated": effective_scenarios,
@@ -148,6 +148,18 @@ class PolicyReporter:
             "generation_mode": generation_mode,
             "message": message,
         }
+        layers = sorted(
+            {
+                str(span["maestro_layer"])
+                for trace in trace_list
+                if isinstance(trace, dict)
+                for span in (trace.get("spans") or ())
+                if isinstance(span, dict) and span.get("maestro_layer") is not None
+            }
+        )
+        if layers:
+            report["maestro_layers"] = layers
+        return report
 
     def generate_sarif(
         self,
@@ -239,6 +251,11 @@ class PolicyReporter:
                         "remediation": violation.remediation,
                         "evidence": violation.evidence,
                         **({"scenario_id": scenario_id} if scenario_id else {}),
+                        **(
+                            {"maestro_layer": violation.maestro_layer}
+                            if violation.maestro_layer is not None
+                            else {}
+                        ),
                     },
                 }
             )

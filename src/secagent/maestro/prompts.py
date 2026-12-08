@@ -132,6 +132,7 @@ def build_payload_synthesizer_prompt(
         "task_context": "",
         "taint_payload": None,
         "is_benign": False,
+        "maestro_layer": "L1-L7 or null",
     }
     output_contract = {
         "schema_version": "1.0",
