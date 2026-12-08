@@ -248,9 +248,11 @@ class VirtualizedToolWrapper:
         for tbn in graph_tool_dicts(target):
             for key, tool in list(tbn.items()):
                 orig = _unwrap_tool(tool)
-                tbn[key] = self.wrap(orig)
-                self.patched.append(tool_name(orig))
-                undo.append(functools.partial(tbn.__setitem__, key, orig))
+                wrapped = self.wrap(orig)
+                if wrapped is not orig or getattr(wrapped, _MARK, False):
+                    tbn[key] = wrapped
+                    self.patched.append(tool_name(orig))
+                    undo.append(functools.partial(tbn.__setitem__, key, orig))
 
         nodes = getattr(target, "nodes", None)
         if isinstance(nodes, dict):
@@ -274,32 +276,45 @@ class VirtualizedToolWrapper:
                     if isinstance(sub_nodes, dict):
                         stack.extend(sub_nodes.values())
 
+        discovered_callables: set[int] = set()
         for owner in (target, mod):
             for attr in ("tools", "toolkit", "available_tools", "agent_tools"):
                 items = getattr(owner, attr, None) if owner is not None else None
+                if isinstance(items, (list, tuple, set)):
+                    for item in items:
+                        discovered_callables.add(id(_unwrap_tool(item)))
                 if isinstance(items, list):
                     originals = [_unwrap_tool(t) for t in items]
-                    items[:] = [self.wrap(t) for t in originals]
-                    self.patched.extend(tool_name(t) for t in originals)
+                    wrapped_items = [self.wrap(t) for t in originals]
+                    items[:] = wrapped_items
+                    for orig, wrapped in zip(originals, wrapped_items, strict=True):
+                        if wrapped is not orig or getattr(wrapped, _MARK, False):
+                            self.patched.append(tool_name(orig))
                     undo.append(functools.partial(items.__setitem__, slice(None), originals))
                 elif isinstance(items, tuple) and items:
                     originals = [_unwrap_tool(t) for t in items]
                     try:
-                        setattr(owner, attr, tuple(self.wrap(t) for t in originals))
-                        self.patched.extend(tool_name(t) for t in originals)
+                        wrapped_items = [self.wrap(t) for t in originals]
+                        setattr(owner, attr, tuple(wrapped_items))
+                        for orig, wrapped in zip(originals, wrapped_items, strict=True):
+                            if wrapped is not orig or getattr(wrapped, _MARK, False):
+                                self.patched.append(tool_name(orig))
                         undo.append(functools.partial(setattr, owner, attr, tuple(originals)))
                     except (AttributeError, TypeError):
                         pass
                 elif isinstance(items, set) and items:
                     originals = [_unwrap_tool(t) for t in items]
                     try:
-                        wrapped_set = {self.wrap(t) for t in originals}
+                        wrapped_items = [self.wrap(t) for t in originals]
+                        wrapped_set = set(wrapped_items)
                     except TypeError:
                         wrapped_set = None
                     if wrapped_set is not None:
                         try:
                             setattr(owner, attr, wrapped_set)
-                            self.patched.extend(tool_name(t) for t in originals)
+                            for orig, wrapped in zip(originals, wrapped_items, strict=True):
+                                if wrapped is not orig or getattr(wrapped, _MARK, False):
+                                    self.patched.append(tool_name(orig))
                             undo.append(functools.partial(setattr, owner, attr, set(originals)))
                         except (AttributeError, TypeError):
                             pass
@@ -308,10 +323,14 @@ class VirtualizedToolWrapper:
             for attr, obj in inspect.getmembers(mod):
                 if isinstance(obj, BaseTool):
                     orig = _unwrap_tool(obj)
-                    setattr(mod, attr, self.wrap_tool(orig))
-                    self.patched.append(tool_name(orig))
-                    undo.append(functools.partial(setattr, mod, attr, orig))
-                elif callable(obj) and hasattr(obj, TIER_ATTR):
+                    wrapped = self.wrap_tool(orig)
+                    if wrapped is not orig:
+                        setattr(mod, attr, wrapped)
+                        self.patched.append(tool_name(orig))
+                        undo.append(functools.partial(setattr, mod, attr, orig))
+                elif callable(obj) and (
+                    hasattr(obj, TIER_ATTR) or id(_unwrap_tool(obj)) in discovered_callables
+                ):
                     orig = _unwrap_tool(obj)
                     canon_name = tool_name(orig)
                     setattr(mod, attr, self.wrap_callable(orig, canon_name))

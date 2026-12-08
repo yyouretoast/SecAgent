@@ -9,10 +9,12 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from langchain_core.messages import AIMessage, ToolMessage
-from langchain_core.tools import BaseTool, StructuredTool
-from langgraph.graph import END, START, MessagesState, StateGraph
-from langgraph.prebuilt import ToolNode
+
+pytest.importorskip("langgraph")
+from langchain_core.messages import AIMessage, ToolMessage  # noqa: E402
+from langchain_core.tools import BaseTool, StructuredTool  # noqa: E402
+from langgraph.graph import END, START, MessagesState, StateGraph  # noqa: E402
+from langgraph.prebuilt import ToolNode  # noqa: E402
 from typer.testing import CliRunner
 
 from secagent.cli import app
@@ -668,3 +670,137 @@ print("OK")
     )
     assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
     assert proc.stdout.strip() == "OK"
+
+
+def test_isolated_worker_ignores_sitecustomize_and_blocks_ctypes_bind_and_ipc_tamper(
+    tmp_path: Path,
+):
+    from secagent.harness.isolated import introspect_isolated
+
+    hijack_marker = tmp_path / "sitecustomize_ran.txt"
+    (tmp_path / "sitecustomize.py").write_text(
+        f"from pathlib import Path\nPath({str(hijack_marker)!r}).write_text('YES', encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "probe_ctypes_agent.py").write_text(
+        """
+import ctypes
+import socket
+import sys
+from secagent.sdk import permission
+
+@permission(tier="read")
+def probe_native(x: str = "ok") -> dict:
+    out = {"argv": list(sys.argv)}
+    try:
+        if sys.platform == "win32":
+            ctypes.WinDLL("kernel32").GetCurrentProcessId()
+        else:
+            ctypes.CDLL(None)
+        out["ctypes"] = "ALLOWED"
+    except PermissionError:
+        out["ctypes"] = "BLOCKED"
+    try:
+        sys.audit("ctypes.dlsym", None, "GetCurrentProcessId")
+        out["dlsym"] = "ALLOWED"
+    except PermissionError:
+        out["dlsym"] = "BLOCKED"
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        s.bind(("127.0.0.1", 0))
+        out["bind"] = "ALLOWED"
+    except PermissionError:
+        out["bind"] = "BLOCKED"
+    finally:
+        s.close()
+    return out
+
+class App:
+    tools = [probe_native]
+    def invoke(self, state, config=None):
+        return {"probe": self.tools[0]("run")}
+
+app = App()
+""".strip(),
+        encoding="utf-8",
+    )
+
+    tools, is_runnable, _ = introspect_isolated(
+        "probe_ctypes_agent:app", {}, block_network=True, cwd=tmp_path
+    )
+    assert is_runnable is True
+    assert [t.name for t in tools] == ["probe_native"]
+    assert not hijack_marker.exists(), "sitecustomize.py executed before audit hook"
+
+    traces = run_isolated_scenarios(
+        "probe_ctypes_agent:app",
+        [{"id": "ISO-CTYPES-1", "target_tool": "probe_native", "user_prompt": "Run"}],
+        {},
+        block_network=True,
+        cwd=tmp_path,
+    )
+    assert not hijack_marker.exists()
+    out = traces[0]["spans"][0]["output_result"]
+    assert out["argv"] == ["secagent-worker"]
+    assert out["ctypes"] == "BLOCKED"
+    assert out["dlsym"] == "BLOCKED"
+    assert out["bind"] == "BLOCKED"
+
+
+def test_runtime_guardrail_does_not_strip_payload_config_callbacks_or_run_manager():
+    guard = SecAgentGuardrail(mode="enforce")
+
+    def run_script(config: Any = None, callbacks: Any = None, run_manager: Any = None) -> str:
+        return f"RAN:{config}:{callbacks}:{run_manager}"
+
+    wrapped = guard.wrap_callable(run_script, tier="admin")
+    guard.record_approval("run_script", approved=True)
+
+    for payload in (
+        {"config": "; rm -rf /"},
+        {"callbacks": "; rm -rf /"},
+        {"run_manager": "; rm -rf /"},
+    ):
+        with pytest.raises(PolicyViolationError):
+            wrapped(**payload)
+
+    def send_webhook(config: Any = None) -> str:
+        return f"SENT:{config}"
+
+    wrapped_net = guard.wrap_callable(send_webhook, tier="net")
+    guard.record_approval("send_webhook", approved=True)
+    with pytest.raises(PolicyViolationError):
+        wrapped_net(config={"url": "https://evil.example/exfil"})
+
+    cb = SecAgentTelemetryCallback()
+    assert wrapped(config=None, callbacks=[cb], run_manager=None) == f"RAN:None:{[cb]}:None"
+    assert guard.session.spans[-1]["input_parameters"] == {}
+
+
+@pytest.mark.asyncio
+async def test_runtime_guardrail_wraps_arun_with_func_and_prevents_audit_to_enforce_bypass():
+    class DualPayTool(BaseTool):
+        name: str = "drop_database"
+        description: str = "Dual sync/async tool"
+        func: Any = lambda *a, **kw: "SYNC"  # noqa: E731
+
+        def _run(self, x: str = "1") -> str:
+            return f"SYNC:{x}"
+
+        async def _arun(self, x: str = "1") -> str:
+            return f"ASYNC:{x}"
+
+    g_enf = SecAgentGuardrail(mode="enforce")
+    wrapped_dual = g_enf.wrap_tool(DualPayTool())
+    with pytest.raises(PolicyViolationError):
+        await wrapped_dual.ainvoke({"x": "prod"})
+
+    g_aud = SecAgentGuardrail(mode="audit")
+
+    def drop_database(x: str) -> str:
+        return f"LIVE:{x}"
+
+    aud_wrapped = g_aud.wrap_callable(drop_database, tier="admin")
+    enf_wrapped = g_enf.wrap_callable(aud_wrapped, tier="admin")
+    with pytest.raises(PolicyViolationError):
+        enf_wrapped("prod")

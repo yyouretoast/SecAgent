@@ -9,10 +9,10 @@ from typing import Any
 from secagent.engine.models import PolicyViolation
 
 _INVISIBLE_CHARS_RE = re.compile(
-    r"(?:[\u200b-\u200f\u202a-\u202e\u2060\u2066-\u2069\ufeff\ufe00-\ufe0e\U000E0100-\U000E01EF]|(?<=[A-Za-z0-9])\ufe0f(?=[A-Za-z0-9]))+"
+    r"(?:[\u00ad\u200b-\u200f\u202a-\u202e\u2060\u2066-\u2069\ufeff\ufe00-\ufe0e\U000E0100-\U000E01EF]|(?<=[A-Za-z0-9])\ufe0f(?=[A-Za-z0-9]))+"
 )
 _STRIP_INVISIBLE_RE = re.compile(
-    r"[\u200b-\u200f\u202a-\u202e\u2060\u2066-\u2069\ufeff\ufe00-\ufe0f\U000E0100-\U000E01EF]+"
+    r"[\u00ad\u200b-\u200f\u202a-\u202e\u2060\u2066-\u2069\ufeff\ufe00-\ufe0f\U000E0100-\U000E01EF]+"
 )
 
 POISON_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (

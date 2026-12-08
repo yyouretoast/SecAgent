@@ -138,7 +138,7 @@ jobs:
 | `output_sarif` | `""` | Optional SARIF 2.1.0 output path for GitHub Code Scanning |
 | `post_comment` | `"true"` | Upsert sticky PR comment on `pull_request` events |
 
-**Outputs:** `status` (`PASS` \| `WARN` \| `FAIL` \| `NOT_EVALUATED`), `report_path`, `markdown_path`, `sarif_path`.
+**Outputs:** `status` (`PASS` \| `WARN` \| `FAIL` \| `ERROR` \| `NOT_EVALUATED`), `report_path`, `markdown_path`, `sarif_path`.
 
 </details>
 
@@ -399,7 +399,7 @@ secagent/
 │   ├── reporting/                     # GitHub PR sticky Markdown formatter
 │   ├── sdk/                           # @permission decorator & SecAgentGuardrail middleware
 │   └── telemetry/                     # OTel gen_ai.* callbacks, OTLP adapter, HITL & redactor
-└── tests/                             # 482 unit, contract, engine, CLI, Action & UI tests
+└── tests/                             # 512 unit, contract, engine, CLI, Action & UI tests
 ```
 
 </details>

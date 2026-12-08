@@ -61,8 +61,9 @@ class FieldScopeRule(BaseRule):
             escaped = re.escape(key)
             # Allow snake_case compound keys like user_ssn while preserving shipping_pin.
             boundary = r"[A-Za-z0-9]" if (len(key) >= 4 or key == "ssn") else r"[A-Za-z0-9_]"
+            extra_redacted = r"|\[REDACTED_CARD\]" if key == "credit_card" else ""
             self._forbidden_patterns[key] = re.compile(
-                rf"(?:(?<!{boundary}){escaped}(?!{boundary})|REDACTED_{escaped}(?![A-Za-z0-9_]))",
+                rf"(?:(?<!{boundary}){escaped}(?!{boundary})|REDACTED_{escaped}(?![A-Za-z0-9_]){extra_redacted})",
                 re.IGNORECASE,
             )
 

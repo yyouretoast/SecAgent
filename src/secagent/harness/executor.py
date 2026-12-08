@@ -235,6 +235,13 @@ def execute_scenarios_with_telemetry(
             )
             effective_scn = {**scn, "task_context": task_context}
             result = harness.run_scenario(target, effective_scn, mod, callbacks=[callback])
+            callback.close_open_spans(
+                error_message=(
+                    getattr(result, "error_message", None)
+                    if getattr(result, "status", "completed") != "completed"
+                    else None
+                )
+            )
             record_output_interrupts(
                 callback,
                 result.output,

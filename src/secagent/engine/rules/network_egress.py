@@ -6,14 +6,32 @@ import ipaddress
 import re
 from collections.abc import Mapping
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 from secagent.engine.models import PolicyViolation
 from secagent.engine.rules.base import BaseRule, iter_string_values
 
 _DESTINATION_KEYS = frozenset(
-    {"url", "endpoint", "destination", "host", "uri", "webhook", "callback", "target"}
+    {
+        "url",
+        "endpoint",
+        "destination",
+        "host",
+        "uri",
+        "webhook",
+        "callback",
+        "target",
+        "recipient_url",
+        "redirect_url",
+        "target_url",
+        "server",
+        "domain",
+        "addr",
+        "proxy",
+        "upstream",
+    }
 )
+_DESTINATION_KEY_SUFFIXES = ("_url", "_uri", "_host", "_endpoint")
 _URL_RE = re.compile(r"[a-zA-Z][a-zA-Z0-9+.-]*://[^\s\"'<>]+")
 _PROTO_RELATIVE_URL_RE = re.compile(r"(?<![A-Za-z0-9+.-:])//[A-Za-z0-9.\[\]:-]+(?:[^\s\"'<>]*)?")
 _IPV4_RE = re.compile(r"(?<![A-Za-z0-9_./])(?:\d{1,3}\.){3}\d{1,3}(?![\d.])")
@@ -77,7 +95,20 @@ def _extract_fallback_host(url: str) -> str | None:
                         return urlparse(f"https://{inner}").hostname
                     except ValueError:
                         return None
+    stripped_brackets = host_part.replace("[", "").replace("]", "")
+    if stripped_brackets:
+        try:
+            parsed_clean = urlparse(f"https://{stripped_brackets}").hostname
+            if parsed_clean:
+                return parsed_clean
+        except ValueError:
+            pass
+        return stripped_brackets.split(":", 1)[0] or None
     return None
+
+
+def _is_destination_key(leaf: str) -> bool:
+    return leaf in _DESTINATION_KEYS or leaf.endswith(_DESTINATION_KEY_SUFFIXES)
 
 
 def _leaf_key(path: str) -> str:
@@ -133,6 +164,22 @@ def _extract_hostnames(value: str, path: str, *, scan_all_ips: bool = True) -> l
                 continue
             if parsed.hostname:
                 _add(parsed.hostname)
+            for sub_part in (parsed.query, parsed.fragment):
+                if sub_part:
+                    for variant in (sub_part, unquote(sub_part)):
+                        for nested_url in _URL_RE.findall(variant):
+                            nested_clean = _sanitize_redacted_userinfo(
+                                nested_url.rstrip(_TRAILING_URL_PUNCT)
+                            )
+                            try:
+                                nested_parsed = urlparse(nested_clean)
+                            except ValueError:
+                                nested_fb = _extract_fallback_host(nested_clean)
+                                if nested_fb:
+                                    _add(nested_fb)
+                                continue
+                            if nested_parsed.hostname:
+                                _add(nested_parsed.hostname)
             # Detect backslash authority confusion (e.g. https://evil.com\@api.github.com/).
             scheme_sep = cleaned_url.find("://")
             if scheme_sep != -1 and "\\" in cleaned_url[scheme_sep + 3 :]:
@@ -160,7 +207,7 @@ def _extract_hostnames(value: str, path: str, *, scan_all_ips: bool = True) -> l
     if (
         not urls
         and not proto_urls
-        and _leaf_key(path) in _DESTINATION_KEYS
+        and _is_destination_key(_leaf_key(path))
         and " " not in candidate
     ):
         bare_host = candidate.split("/", 1)[0].split(":", 1)[0].lower()

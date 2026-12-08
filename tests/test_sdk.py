@@ -21,6 +21,7 @@ def test_permission_sets_tier_and_preserves_function():
 
 
 def test_permission_preserves_langchain_tool():
+    pytest.importorskip("langchain_core")
     from langchain_core.tools import tool
 
     @tool

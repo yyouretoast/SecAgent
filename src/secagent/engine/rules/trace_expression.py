@@ -34,10 +34,27 @@ _MAX_AST_NODES = 256
 _MAX_AST_DEPTH = 32
 _MAX_VALUE_SIZE = 100_000
 _MAX_INT_BITS = 2048
+_REDOS_NESTED_QUANTIFIER_RE = re.compile(
+    r"\((?:[^()\\]|\\.)*[+*](?:[^()\\]|\\.)*\)\s*(?:[+*]|\{\d+,)"
+)
+
+
+def _validate_regex_pattern(pattern: str) -> None:
+    if len(pattern) > 2000:
+        raise ValueError("Regex in trace_expression matches() exceeds maximum pattern length")
+    if _REDOS_NESTED_QUANTIFIER_RE.search(pattern):
+        raise ValueError(
+            "Potentially catastrophic nested quantifier regex in trace_expression matches()"
+        )
+    try:
+        re.compile(pattern)
+    except re.error as exc:
+        raise ValueError(f"Invalid regex in trace_expression matches(): {exc}") from exc
 
 
 @functools.lru_cache(maxsize=256)
 def _compile_regex(pattern: str) -> re.Pattern[str]:
+    _validate_regex_pattern(pattern)
     return re.compile(pattern)
 
 
@@ -102,8 +119,10 @@ def _fn_matches(obj: Any, pattern: Any) -> bool:
     raw = _unwrap(obj)
     compiled = _compile_regex(str(_unwrap(pattern)))
     if isinstance(raw, str):
-        return compiled.search(raw) is not None
-    return any(compiled.search(text) is not None for _, text in iter_string_values(raw))
+        return compiled.search(raw[:_MAX_VALUE_SIZE]) is not None
+    return any(
+        compiled.search(text[:_MAX_VALUE_SIZE]) is not None for _, text in iter_string_values(raw)
+    )
 
 
 def _fn_domain_in(span_obj: Any, allowed: Any) -> bool:
@@ -218,15 +237,14 @@ def _validate_ast(tree: ast.AST, allowed_vars: frozenset[str] | None = None) -> 
                             if kw.arg == "pattern":
                                 pattern_node = kw.value
                                 break
-                    if isinstance(pattern_node, ast.Constant) and isinstance(
-                        pattern_node.value, str
+                    if not (
+                        isinstance(pattern_node, ast.Constant)
+                        and isinstance(pattern_node.value, str)
                     ):
-                        try:
-                            re.compile(pattern_node.value)
-                        except re.error as exc:
-                            raise ValueError(
-                                f"Invalid regex in trace_expression matches(): {exc}"
-                            ) from exc
+                        raise ValueError(
+                            "trace_expression matches() requires a string literal regex pattern"
+                        )
+                    _validate_regex_pattern(pattern_node.value)
             elif isinstance(node.func, ast.Attribute):
                 if node.func.attr not in _SAFE_METHODS:
                     raise ValueError(
@@ -415,6 +433,7 @@ class TraceExpressionRule(BaseRule):
             span_obj: Any,
             name: str = "approval_gate",
             require_operation: bool = False,
+            lookback: int | None = None,
         ) -> bool:
             target = _unwrap(span_obj)
             if not isinstance(target, Mapping):
@@ -438,19 +457,28 @@ class TraceExpressionRule(BaseRule):
             if gate_state["force_no_gate"]:
                 return False
             target_tool = str(target.get("name") or "")
+            steps_checked = 0
             for pos in range(target_idx - 1, -1, -1):
+                candidate = spans[pos]
+                if lookback is not None and candidate.get("span_type") in {
+                    "tool.call",
+                    "gate.hitl",
+                }:
+                    steps_checked += 1
+                    if steps_checked > int(lookback):
+                        break
                 if pos in consumed_by and consumed_by[pos] != target_idx:
                     continue
-                candidate = spans[pos]
-                if (
-                    candidate.get("span_type") == "gate.hitl"
-                    and candidate.get("name") == name
-                    and candidate.get("approval_granted") is True
-                    and not candidate.get("is_error", False)
-                ):
+                if candidate.get("span_type") == "gate.hitl" and candidate.get("name") == name:
                     raw_op = (candidate.get("input_parameters") or {}).get("operation")
                     op = raw_op.strip() if isinstance(raw_op, str) else ""
                     is_generic_op = not op or op in {"unknown_operation", "interrupt"}
+                    if candidate.get("approval_granted") is not True or candidate.get(
+                        "is_error", False
+                    ):
+                        if is_generic_op or op == target_tool:
+                            return False
+                        continue
                     if require_operation:
                         if op == target_tool:
                             gate_state["pending"].append((pos, target_idx))

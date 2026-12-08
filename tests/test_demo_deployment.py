@@ -6,7 +6,10 @@ import json
 import sys
 from pathlib import Path
 
-from streamlit.testing.v1 import AppTest
+import pytest
+
+pytest.importorskip("streamlit")
+from streamlit.testing.v1 import AppTest  # noqa: E402
 
 from scripts.demo_shell import (
     _dashboard_url,
@@ -128,7 +131,8 @@ def test_streamlit_apptest_demo_mode_otlp_preset(tmp_path: Path, monkeypatch):
     at.run(timeout=20)
 
     assert not at.exception
-    assert len(at.dataframe) >= 1 or len(at.error) >= 1
+    assert len(at.dataframe) >= 1
+    assert any("FAIL" in err.value for err in at.error)
 
 
 def test_render_yaml_and_dockerfile_cli_present():
@@ -166,3 +170,74 @@ def test_build_demo_bundle_falls_back_without_langgraph(monkeypatch):
     safe_only, no_base = _build_demo_bundle("safe")
     assert safe_only["status"] == "PASS"
     assert no_base is None
+
+
+def test_hosted_demo_hides_server_path_inputs_and_redacts_host_paths(tmp_path: Path, monkeypatch):
+    from secagent.app import _build_demo_bundle
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("SECAGENT_HOSTED_DEMO", "1")
+    monkeypatch.setattr(sys, "argv", ["app.py"])
+
+    at = AppTest.from_file(str(APP_PATH))
+    at.query_params["preset"] = "mcp"
+    at.run(timeout=20)
+
+    assert not at.exception
+    assert len(at.sidebar.text_input) == 0
+
+    mcp_report, _ = _build_demo_bundle("mcp")
+    assert mcp_report["agent"] == "mcp:tests/fixtures/mcp/sample_mcp_manifest.json"
+    otlp_report, _ = _build_demo_bundle("otlp")
+    assert otlp_report["agent"] == "tests/fixtures/otlp/sample_otlp_trace.json"
+
+
+def test_demo_shell_supports_short_m_rejects_dot_output_and_isolate_without_pythonpath(
+    tmp_path: Path, monkeypatch
+):
+    from scripts.demo_shell import _run_secagent_inprocess
+
+    prepare_session_workspace(tmp_path, repo_root=ROOT_DIR)
+    res_m = validate_secagent_args(
+        ["scan", "--agent", "examples.finance_agent.agent:app", "-m", "out.md"],
+        session_dir=tmp_path,
+        repo_root=ROOT_DIR,
+    )
+    assert res_m.ok
+
+    res_dot = validate_secagent_args(
+        ["scan", "--trace", "tests/fixtures/sample_trace.json", "-o", "."],
+        session_dir=tmp_path,
+        repo_root=ROOT_DIR,
+    )
+    assert not res_dot.ok
+    assert "not a directory" in (res_dot.error or "")
+
+    monkeypatch.delenv("PYTHONPATH", raising=False)
+    rc = _run_secagent_inprocess(
+        [
+            "scan",
+            "--agent",
+            "examples.devops_agent.agent:app",
+            "--isolate",
+            "--output-report",
+            "iso.json",
+            "--output-markdown",
+            "iso.md",
+            "--quiet",
+        ],
+        session_dir=tmp_path,
+        repo_root=ROOT_DIR,
+    )
+    assert rc == 0
+    assert (tmp_path / "iso.json").is_file()
+
+
+def test_load_scenarios_from_dir_skips_template_yaml(tmp_path: Path):
+    from secagent.generator.synthesis import load_scenarios_from_dir
+
+    (tmp_path / "TEMPLATE.yaml").write_text(
+        (ROOT_DIR / "scenarios" / "TEMPLATE.yaml").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    assert load_scenarios_from_dir(tmp_path) == []

@@ -229,3 +229,10 @@ def test_generate_sarif_maps_all_severity_levels_and_registers_rules():
     registered_ids = {r["id"] for r in run["tool"]["driver"]["rules"]}
     assert [r["level"] for r in run["results"]] == ["error", "error", "warning", "note"]
     assert all(r["ruleId"] in registered_ids for r in run["results"])
+
+
+def test_sarif_artifact_uri_handles_nonexistent_windows_paths():
+    from secagent.engine.reporter import _sarif_artifact_uri
+
+    assert _sarif_artifact_uri(r"C:\nonexistent\agent.py") == "agent.py"
+    assert _sarif_artifact_uri(r"D:\workspace\sub\trace.json") == "trace.json"

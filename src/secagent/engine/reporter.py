@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Sequence
 from itertools import zip_longest
 from pathlib import Path
@@ -35,6 +36,9 @@ def _owasp_tag(owasp_category: str) -> list[str]:
     return tags
 
 
+_WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:(?=[/\\])")
+
+
 def _sarif_artifact_uri(agent_name: str) -> str:
     """Resolve an agent entrypoint or trace path to a valid relative SARIF artifact URI."""
     if not agent_name or not agent_name.strip():
@@ -50,21 +54,27 @@ def _sarif_artifact_uri(agent_name: str) -> str:
             rel = candidate.name
         return quote(rel, safe="/:@-._~")
 
-    mod_name, _, _ = raw.partition(":")
-    rel_base = mod_name.replace(".", "/")
-    for probe in (
-        Path(f"{rel_base}.py"),
-        Path("src") / f"{rel_base}.py",
-        Path(rel_base) / "__init__.py",
-    ):
-        if probe.exists():
-            return quote(probe.as_posix(), safe="/:@-._~")
+    is_fs_path = (
+        bool(_WINDOWS_DRIVE_RE.match(raw))
+        or "/" in raw
+        or "\\" in raw
+        or raw.lower().endswith((".json", ".yaml", ".yml", ".py"))
+    )
+    if not is_fs_path:
+        mod_name, _, _ = raw.partition(":")
+        rel_base = mod_name.replace(".", "/")
+        for probe in (
+            Path(f"{rel_base}.py"),
+            Path("src") / f"{rel_base}.py",
+            Path(rel_base) / "__init__.py",
+        ):
+            if probe.exists():
+                return quote(probe.as_posix(), safe="/:@-._~")
 
-    if ":" in raw or (
-        "." in mod_name and not mod_name.lower().endswith((".json", ".yaml", ".yml", ".py"))
-    ):
-        return quote(f"{rel_base}.py", safe="/:@-._~")
-    sanitized = raw.replace("\\", "/").replace(":", "/")
+        if ":" in raw or "." in mod_name:
+            return quote(f"{rel_base}.py", safe="/:@-._~")
+
+    sanitized = _WINDOWS_DRIVE_RE.sub("", raw.replace("\\", "/")).replace(":", "/")
     if sanitized.startswith("/") or ".." in Path(sanitized).parts:
         sanitized = Path(sanitized).name or "default_fixture"
     return quote(sanitized, safe="/:@-._~")

@@ -339,6 +339,8 @@ def load_scenarios_from_dir(scenarios_dir: Path) -> list[dict[str, Any]]:
         + list(scenarios_dir.glob("*.yml"))
         + list(scenarios_dir.glob("*.json"))
     ):
+        if path.name.lower() == "template.yaml":
+            continue
         if path.name in ("generated_scenarios.json", "fuzz_findings.json"):
             bundle_files.append(path)
         else:

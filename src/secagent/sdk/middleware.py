@@ -18,11 +18,24 @@ from secagent.telemetry.hitl import HITLNormalizer
 
 _INTERNAL_CALLBACK_KWARGS = frozenset({"run_manager", "callbacks", "config"})
 _WRAPPED_MARKER = "_secagent_guardrail_wrapped"
+_WRAPPED_BY_ATTR = "_secagent_guardrail_id"
+_WRAPPED_MODE_ATTR = "_secagent_guardrail_mode"
+
+
+def _is_internal_callback_arg(key: str, value: Any) -> bool:
+    """Only omit LangChain internal callback objects, never user-supplied JSON/primitive payloads."""
+    if key not in _INTERNAL_CALLBACK_KWARGS:
+        return False
+    if value is None:
+        return True
+    if key == "callbacks" and isinstance(value, (list, tuple)) and value:
+        return all(hasattr(item, "on_tool_start") or hasattr(item, "handlers") for item in value)
+    return not isinstance(value, (str, int, float, bool, bytes, list, tuple, dict))
 
 
 def _sanitize_bound_args(bound: Mapping[str, Any]) -> dict[str, Any]:
     return {
-        str(k): _json_value(v) for k, v in bound.items() if str(k) not in _INTERNAL_CALLBACK_KWARGS
+        str(k): _json_value(v) for k, v in bound.items() if not _is_internal_callback_arg(str(k), v)
     }
 
 
@@ -232,7 +245,10 @@ class SecAgentGuardrail:
         from secagent.harness.introspector import explicit_tier_of, resolve_permission_tier
         from secagent.harness.sandbox import _bind_arguments, _is_async_callable
 
-        if getattr(fn, _WRAPPED_MARKER, False):
+        if getattr(fn, _WRAPPED_MARKER, False) and (
+            getattr(fn, _WRAPPED_BY_ATTR, None) == id(self)
+            or (getattr(fn, _WRAPPED_MODE_ATTR, None) == "enforce" and self.mode == "audit")
+        ):
             return fn
 
         label = str(name or getattr(fn, "__name__", "unknown_tool"))
@@ -253,6 +269,8 @@ class SecAgentGuardrail:
                 return output
 
             setattr(awrapper, _WRAPPED_MARKER, True)
+            setattr(awrapper, _WRAPPED_BY_ATTR, id(self))
+            setattr(awrapper, _WRAPPED_MODE_ATTR, self.mode)
             return awrapper
 
         @functools.wraps(fn)
@@ -268,6 +286,8 @@ class SecAgentGuardrail:
             return output
 
         setattr(swrapper, _WRAPPED_MARKER, True)
+        setattr(swrapper, _WRAPPED_BY_ATTR, id(self))
+        setattr(swrapper, _WRAPPED_MODE_ATTR, self.mode)
         return swrapper
 
     def wrap_tool(self, tool: Any) -> Any:
@@ -284,22 +304,51 @@ class SecAgentGuardrail:
             BaseTool = None  # type: ignore[misc,assignment]
 
         if BaseTool is not None and isinstance(tool, BaseTool):
+            if getattr(tool, _WRAPPED_MARKER, False) and (
+                getattr(tool, _WRAPPED_BY_ATTR, None) == id(self)
+                or (getattr(tool, _WRAPPED_MODE_ATTR, None) == "enforce" and self.mode == "audit")
+            ):
+                return tool
             label = tool_name(tool)
             resolved_tier = resolve_permission_tier(label, explicit_tier_of(tool), self.overrides)
             update: dict[str, Any] = {}
             func = getattr(tool, "func", None)
             coroutine = getattr(tool, "coroutine", None)
-            if callable(func) and not getattr(func, _WRAPPED_MARKER, False):
-                update["func"] = self.wrap_callable(func, label, resolved_tier)
-            if callable(coroutine) and not getattr(coroutine, _WRAPPED_MARKER, False):
-                update["coroutine"] = self.wrap_callable(coroutine, label, resolved_tier)
-            if not update and not callable(func) and not callable(coroutine):
-                for attr in ("_run", "_arun"):
-                    if getattr(type(tool), attr, None) is not getattr(BaseTool, attr, None):
-                        raw_method = getattr(tool, attr)
-                        if not getattr(raw_method, _WRAPPED_MARKER, False):
-                            update[attr] = self.wrap_callable(raw_method, label, resolved_tier)
-            return tool.model_copy(update=update) if update else tool
+            if callable(func):
+                wrapped_func = self.wrap_callable(func, label, resolved_tier)
+                if wrapped_func is not func:
+                    update["func"] = wrapped_func
+            if callable(coroutine):
+                wrapped_coro = self.wrap_callable(coroutine, label, resolved_tier)
+                if wrapped_coro is not coroutine:
+                    update["coroutine"] = wrapped_coro
+            if not callable(func) and getattr(type(tool), "_run", None) is not getattr(
+                BaseTool, "_run", None
+            ):
+                raw_run = getattr(tool, "_run")
+                wrapped_run = self.wrap_callable(raw_run, label, resolved_tier)
+                if wrapped_run is not raw_run:
+                    update["_run"] = wrapped_run
+            if not callable(coroutine) and getattr(type(tool), "_arun", None) is not getattr(
+                BaseTool, "_arun", None
+            ):
+                raw_arun = getattr(tool, "_arun")
+                wrapped_arun = self.wrap_callable(raw_arun, label, resolved_tier)
+                if wrapped_arun is not raw_arun:
+                    update["_arun"] = wrapped_arun
+            if not update:
+                return tool
+            copied = tool.model_copy(update=update)
+            for attr_name, attr_val in (
+                (_WRAPPED_MARKER, True),
+                (_WRAPPED_BY_ATTR, id(self)),
+                (_WRAPPED_MODE_ATTR, self.mode),
+            ):
+                try:
+                    object.__setattr__(copied, attr_name, attr_val)
+                except Exception:
+                    pass
+            return copied
         return self.wrap_callable(tool)
 
     def wrap_tools(self, tools: Sequence[Any]) -> list[Any]:

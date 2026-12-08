@@ -58,7 +58,7 @@ inputs:
 
 outputs:
   status:
-    description: "Scan verdict (PASS, WARN, FAIL, or NOT_EVALUATED)"
+    description: "Scan verdict (PASS, WARN, FAIL, ERROR, or NOT_EVALUATED)"
     value: ${{ steps.secagent_scan.outputs.status }}
   report_path:
     description: "Path to generated JSON audit report"
@@ -125,7 +125,11 @@ runs:
         INPUT_TIMEOUT: ${{ inputs.timeout }}
         WORK_DIR: ${{ github.workspace }}
       run: |
-        export PYTHONPATH="${WORK_DIR}${PYTHONPATH:+:$PYTHONPATH}"
+        PP_SEP=":"
+        case "$(uname -s 2>/dev/null || echo '')" in
+          MINGW*|MSYS*|CYGWIN*|Windows_NT*) PP_SEP=";" ;;
+        esac
+        export PYTHONPATH="${WORK_DIR}${PYTHONPATH:+${PP_SEP}${PYTHONPATH}}"
         INPUT_AGENT_ENTRYPOINT="${INPUT_AGENT_ENTRYPOINT#"${INPUT_AGENT_ENTRYPOINT%%[![:space:]]*}"}"
         INPUT_AGENT_ENTRYPOINT="${INPUT_AGENT_ENTRYPOINT%"${INPUT_AGENT_ENTRYPOINT##*[![:space:]]}"}"
         rm -f "$INPUT_OUTPUT_REPORT" "$INPUT_OUTPUT_MARKDOWN"
@@ -184,10 +188,14 @@ runs:
         if [ -n "${GITHUB_STEP_SUMMARY:-}" ] && [ -f "$INPUT_OUTPUT_MARKDOWN" ]; then
           cat "$INPUT_OUTPUT_MARKDOWN" >> "$GITHUB_STEP_SUMMARY"
         fi
+        SARIF_OUT=""
+        if [ -n "$INPUT_OUTPUT_SARIF" ] && [ -f "$INPUT_OUTPUT_SARIF" ]; then
+          SARIF_OUT="$INPUT_OUTPUT_SARIF"
+        fi
         {
           printf 'report_path<<SECAGENT_EOF\n%s\nSECAGENT_EOF\n' "$INPUT_OUTPUT_REPORT"
           printf 'markdown_path<<SECAGENT_EOF\n%s\nSECAGENT_EOF\n' "$INPUT_OUTPUT_MARKDOWN"
-          printf 'sarif_path<<SECAGENT_EOF\n%s\nSECAGENT_EOF\n' "$INPUT_OUTPUT_SARIF"
+          printf 'sarif_path<<SECAGENT_EOF\n%s\nSECAGENT_EOF\n' "$SARIF_OUT"
           echo "status=$REPORT_STATUS"
         } >> "$GITHUB_OUTPUT"
 

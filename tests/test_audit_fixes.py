@@ -408,6 +408,7 @@ def test_predecessor_gate_allows_parallel_approved_batch_but_still_blocks_replay
 
 
 def test_executor_records_uncaptured_plain_python_tools_in_mixed_runs():
+    pytest.importorskip("langchain_core")
     from langchain_core.tools import tool as lc_tool
     from rich.console import Console
 
@@ -637,6 +638,7 @@ def test_cli_validation_trace_exclusivity_missing_policies_serve_dir_and_fuzz_cl
 def test_dashboard_warn_only_external_trace_and_mcp_removed_pins(tmp_path: Path, monkeypatch):
     import json
 
+    pytest.importorskip("streamlit")
     from streamlit.testing.v1 import AppTest
 
     app_path = ROOT_DIR / "src" / "secagent" / "app.py"

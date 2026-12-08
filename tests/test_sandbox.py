@@ -3,9 +3,11 @@ import types
 from typing import Any
 
 import pytest
-from langchain_core.tools import BaseTool
-from langgraph.graph import END, START, StateGraph
-from langgraph.prebuilt import ToolNode
+
+pytest.importorskip("langgraph")
+from langchain_core.tools import BaseTool  # noqa: E402
+from langgraph.graph import END, START, StateGraph  # noqa: E402
+from langgraph.prebuilt import ToolNode  # noqa: E402
 
 from secagent.agent.state import AgentState
 from secagent.harness import MOCK_RESPONSE, VirtualizedToolWrapper

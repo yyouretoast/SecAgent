@@ -36,13 +36,19 @@ class TraceExporter:
 
     @staticmethod
     def redact(trace: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(trace, dict):
+            return trace
         document = copy.deepcopy(trace)
         if "metadata" in document:
             document["metadata"] = PIIRedactor.scrub_container(document["metadata"])
-        for span in document.get("spans", []):
-            for field in ("input_parameters", "output_result", "error_message", "attributes"):
-                if field in span:
-                    span[field] = PIIRedactor.scrub_container(span[field])
+        spans = document.get("spans")
+        if isinstance(spans, list):
+            for span in spans:
+                if not isinstance(span, dict):
+                    continue
+                for field in ("input_parameters", "output_result", "error_message", "attributes"):
+                    if field in span:
+                        span[field] = PIIRedactor.scrub_container(span[field])
         return document
 
     def validate(self, trace: dict[str, Any]) -> dict[str, Any]:

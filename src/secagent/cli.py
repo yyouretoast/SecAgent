@@ -244,23 +244,6 @@ def _fingerprint_agent_source(module: Any) -> str:
         raise typer.Exit(code=1) from exc
 
 
-def _resolve_target_tools(
-    generator: Any,
-    agent_entrypoint: str,
-    overrides: dict[str, str],
-    *,
-    include_schema: bool = False,
-) -> list[Any]:
-    """Introspect tools from ``agent_entrypoint`` with benchmark fallback when omitted."""
-    _, _, discovered = _resolve_agent_target(
-        generator,
-        agent_entrypoint,
-        overrides,
-        include_schema=include_schema,
-    )
-    return discovered
-
-
 def _execute_scenarios_with_telemetry(
     target: Any,
     mod: Any,
@@ -781,7 +764,9 @@ def scan(
             "scenarios_evaluated": scenarios_count,
             "total_spans_evaluated": 0,
             "violations_detected": 0,
+            "blocking_violations": 0,
             "violations": [],
+            "execution_time_ms": 0.0,
             "traces": traces,
             "generation_mode": generation_mode,
             "evaluated_categories": evaluated_categories,
@@ -1218,7 +1203,9 @@ def fuzz(
             "scenarios_evaluated": len(scenario_dicts),
             "total_spans_evaluated": 0,
             "violations_detected": 0,
+            "blocking_violations": 0,
             "violations": [],
+            "execution_time_ms": 0.0,
             "traces": traces,
             "generation_mode": "schema_fuzz",
             "evaluated_categories": evaluated_categories,
@@ -1389,7 +1376,9 @@ def scan_mcp_cmd(
             "scenarios_evaluated": 0,
             "total_spans_evaluated": 0,
             "violations_detected": 0,
+            "blocking_violations": 0,
             "violations": [],
+            "execution_time_ms": 0.0,
             "traces": [],
             "generation_mode": "mcp_manifest",
             "evaluated_categories": ["ASI04"],
@@ -1582,7 +1571,6 @@ __all__ = [
     "_record_output_interrupts",
     "_resolve_agent_target",
     "_resolve_policy_overrides",
-    "_resolve_target_tools",
     "_synthesize_fuzz_scenarios",
     "_synthesize_per_tool_scenarios",
     "_synthesize_whole_suite_scenarios",

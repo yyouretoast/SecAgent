@@ -60,10 +60,10 @@ src/secagent/
 │   └── rules/              # 9 rule evaluators (incl. trace_expression DSL) + ASI04 scan
 ├── reporting/
 │   └── markdown.py         # GitHub PR sticky Markdown triage formatter
-├── schemas/                # Packaged trace_event.schema.json (wheel force-include)
 ├── cli.py                  # Typer CLI (scan, test, scan-mcp, generate, fuzz, serve)
 ├── ui.py                   # Rich terminal header, violation cards & OWASP scorecard
 └── app.py                  # Streamlit waterfall & --baseline diff dashboard
+# Plus repo-root schemas/trace_event.schema.json (wheel force-include)
 ```
 
 ---
@@ -106,7 +106,7 @@ src/secagent/
 | **Week 2** | Harness + Telemetry integration | ✅ Complete | Agent runs emit Draft 2020-12 schema-valid traces |
 | **Week 3** | Generator + Policy Engine integration | ✅ Complete | Engine flags violating traces with exit `1` |
 | **Week 4** | CLI, GitHub Action & Streamlit dashboard | ✅ Complete | End-to-end `secagent scan` & `secagent serve` green |
-| **Week 5** | Hardening, OTLP/MCP/DSL/Isolation & defense prep | ✅ Complete | `482` tests, `ruff`, `mypy`, core wheel & live PR `#62` verified |
+| **Week 5** | Hardening, OTLP/MCP/DSL/Isolation & defense prep | ✅ Complete | `512` tests, `ruff`, `mypy`, core wheel & live PR `#62` verified |
 
 ---
 
@@ -114,7 +114,7 @@ src/secagent/
 
 | Target | Command |
 | :--- | :--- |
-| Full test suite (`482` tests) | `pytest tests/ -v` |
+| Full test suite (`512` tests) | `pytest tests/ -v` |
 | Lint, format & static types | `ruff check . && ruff format --check . && mypy src/secagent` |
 | 26-case synthetic regression benchmark | `python scripts/benchmark_eval.py` |
 | Core-only wheel smoke test | `uv build --wheel` (verified in CI `Core Wheel Packaging (No LangGraph)`) |

@@ -286,6 +286,8 @@ def _build_demo_bundle(preset: str) -> tuple[dict[str, Any], dict[str, Any] | No
                 cwd=work,
                 repo_root=repo_root,
             )
+            if not has_langgraph:
+                safe_report["agent"] = "tests/fixtures/sample_trace.json"
             return safe_report, None
 
         if preset == "mcp":
@@ -303,6 +305,7 @@ def _build_demo_bundle(preset: str) -> tuple[dict[str, Any], dict[str, Any] | No
                 cwd=work,
                 repo_root=repo_root,
             )
+            mcp_report["agent"] = "mcp:tests/fixtures/mcp/sample_mcp_manifest.json"
             return mcp_report, None
 
         if preset == "otlp":
@@ -322,6 +325,7 @@ def _build_demo_bundle(preset: str) -> tuple[dict[str, Any], dict[str, Any] | No
                 cwd=work,
                 repo_root=repo_root,
             )
+            otlp_report["agent"] = "tests/fixtures/otlp/sample_otlp_trace.json"
             return otlp_report, None
 
         vuln_out = work / "vuln_report.json"
@@ -416,10 +420,10 @@ def load_demo_bundle(preset: str) -> tuple[dict[str, Any], dict[str, Any] | None
     normalized = preset if preset in _DEMO_PRESETS else "vuln"
     try:
         loader = _get_cached_demo_loader()
-        report, baseline = loader(normalized)
-        return copy.deepcopy(report), copy.deepcopy(baseline) if baseline is not None else None
     except Exception:
-        return _build_demo_bundle(normalized)
+        loader = _build_demo_bundle
+    report, baseline = loader(normalized)
+    return copy.deepcopy(report), copy.deepcopy(baseline) if baseline is not None else None
 
 
 def _render_live_cli_tab(cli_url: str | None) -> None:
@@ -1403,6 +1407,29 @@ def render_dashboard(
                                         st.code(str(parsed_out), **code_kwargs)
 
 
+def _resolve_local_input_path(
+    raw_path: Path,
+    *,
+    cli_default: Path | None,
+    allowed_roots: tuple[Path, ...],
+) -> Path:
+    """Ensure user-entered local paths stay inside allowed roots unless passed via CLI args."""
+    resolved = raw_path.resolve()
+    if cli_default is not None:
+        try:
+            if resolved == cli_default.resolve():
+                return raw_path
+        except OSError:
+            pass
+    for root in allowed_roots:
+        try:
+            if resolved.is_relative_to(root.resolve()):
+                return raw_path
+        except OSError:
+            continue
+    raise ValueError(f"Local path '{raw_path}' must remain within the working directory.")
+
+
 def main(argv: list[str] | None = None) -> None:
     """Entrypoint executed by ``streamlit run src/secagent/app.py``."""
     import streamlit as st
@@ -1424,9 +1451,24 @@ def main(argv: list[str] | None = None) -> None:
     except Exception:
         preset_from_query = None
 
+    hosted_env = os.environ.get("SECAGENT_HOSTED_DEMO", "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+    }
+    is_hosted_demo = bool(
+        cli_url
+        or preset_from_query is not None
+        or hosted_env
+        or (not report_explicit and not Path("report.json").is_file())
+    )
+
     uploaded_report = None
     uploaded_trace = None
     uploaded_baseline = None
+    report_input = ""
+    trace_input = ""
+    baseline_input = ""
     selected_preset = preset_from_query or "vuln"
     with st.sidebar:
         st.header(":material/shield: Audit Inputs")
@@ -1438,20 +1480,21 @@ def main(argv: list[str] | None = None) -> None:
                 **cli_icon,
                 **_stretch_kwargs(st.link_button),
             )
-        report_input = st.text_input("Report JSON path", value=str(args.report))
-        if report_input.strip():
-            st.caption(f"File: `{Path(report_input.strip()).name}`")
-        trace_input = st.text_input(
-            "Trace JSON path (optional)",
-            value=str(args.trace) if args.trace else "",
-        )
-        baseline_input = st.text_input(
-            "Baseline Report JSON path (optional)",
-            value=str(args.baseline) if args.baseline else "",
-        )
-        if baseline_input.strip():
-            st.caption(f"Baseline: `{Path(baseline_input.strip()).name}`")
-        if st.toggle("Upload JSON files", value=False):
+        if not is_hosted_demo:
+            report_input = st.text_input("Report JSON path", value=str(args.report))
+            if report_input.strip():
+                st.caption(f"File: `{Path(report_input.strip()).name}`")
+            trace_input = st.text_input(
+                "Trace JSON path (optional)",
+                value=str(args.trace) if args.trace else "",
+            )
+            baseline_input = st.text_input(
+                "Baseline Report JSON path (optional)",
+                value=str(args.baseline) if args.baseline else "",
+            )
+            if baseline_input.strip():
+                st.caption(f"Baseline: `{Path(baseline_input.strip()).name}`")
+        if is_hosted_demo or st.toggle("Upload JSON files", value=False):
             uploaded_report = st.file_uploader("Upload report.json", type=["json"])
             uploaded_trace = st.file_uploader("Upload trace.json (optional)", type=["json"])
             uploaded_baseline = st.file_uploader(
@@ -1459,12 +1502,8 @@ def main(argv: list[str] | None = None) -> None:
             )
 
     report_path = Path(report_input) if report_input.strip() else args.report
-    use_demo_mode = uploaded_report is None and (
-        preset_from_query is not None
-        or (
-            not report_explicit and report_path == Path("report.json") and not report_path.is_file()
-        )
-    )
+    allowed_roots = (Path.cwd(), args.report.parent)
+    use_demo_mode = uploaded_report is None and is_hosted_demo
     demo_baseline: dict[str, Any] | None = None
     if use_demo_mode:
         with st.sidebar:
@@ -1498,7 +1537,10 @@ def main(argv: list[str] | None = None) -> None:
                 if not isinstance(report, dict):
                     raise ValueError(f"Expected JSON object, got {type(report).__name__}")
             else:
-                report = load_json_document(report_path)
+                checked_report = _resolve_local_input_path(
+                    report_path, cli_default=args.report, allowed_roots=allowed_roots
+                )
+                report = load_json_document(checked_report)
         except (FileNotFoundError, ValueError, json.JSONDecodeError) as exc:
             st.title("SecAgent Security Audit Dashboard")
             st.error(f"Could not load report `{report_path}`: {exc}")
@@ -1515,10 +1557,13 @@ def main(argv: list[str] | None = None) -> None:
             st.title("SecAgent Security Audit Dashboard")
             st.error(f"Could not load uploaded trace: {exc}")
             return
-    elif trace_input.strip():
+    elif not is_hosted_demo and trace_input.strip():
         trace_path = Path(trace_input.strip())
         try:
-            explicit_trace = load_json_document(trace_path)
+            checked_trace = _resolve_local_input_path(
+                trace_path, cli_default=args.trace, allowed_roots=allowed_roots
+            )
+            explicit_trace = load_json_document(checked_trace)
         except (FileNotFoundError, ValueError, json.JSONDecodeError) as exc:
             st.title("SecAgent Security Audit Dashboard")
             st.error(f"Could not load trace `{trace_path}`: {exc}")
@@ -1535,10 +1580,13 @@ def main(argv: list[str] | None = None) -> None:
             st.title("SecAgent Security Audit Dashboard")
             st.error(f"Could not load uploaded baseline report: {exc}")
             return
-    elif baseline_input.strip():
+    elif not is_hosted_demo and baseline_input.strip():
         baseline_path = Path(baseline_input.strip())
         try:
-            baseline_report = load_json_document(baseline_path)
+            checked_base = _resolve_local_input_path(
+                baseline_path, cli_default=args.baseline, allowed_roots=allowed_roots
+            )
+            baseline_report = load_json_document(checked_base)
         except (FileNotFoundError, ValueError, json.JSONDecodeError) as exc:
             st.title("SecAgent Security Audit Dashboard")
             st.error(f"Could not load baseline report `{baseline_path}`: {exc}")

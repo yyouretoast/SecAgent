@@ -156,13 +156,15 @@ def _split_flag_token(token: str) -> tuple[str, str | None]:
 
 def _infer_preset_hint(args: Sequence[str], subcommand: str | None) -> str | None:
     joined = " ".join(args)
-    if subcommand == "scan-mcp" or "sample_mcp_manifest" in joined:
+    if subcommand == "scan-mcp" or "sample_mcp_manifest" in joined or "mcp_report.json" in joined:
         return "mcp"
-    if "sample_otlp_trace" in joined:
+    if "sample_otlp_trace" in joined or "otlp_report.json" in joined:
         return "otlp"
-    if "examples.finance_agent.agent:app" in joined and "vulnerable_app" not in joined:
+    if (
+        "examples.finance_agent.agent:app" in joined and "vulnerable_app" not in joined
+    ) or "safe_report.json" in joined:
         return "safe"
-    if "vulnerable_app" in joined:
+    if "vulnerable_app" in joined or "vuln_report.json" in joined:
         return "vuln"
     return None
 
@@ -242,8 +244,7 @@ def validate_secagent_args(
             idx += 1
             continue
 
-        is_short_o = flag == "-o"
-        if flag in _OUTPUT_PATH_FLAGS or is_short_o:
+        if flag in _OUTPUT_PATH_FLAGS or flag in {"-o", "-m"}:
             val = inline_val
             if val is None:
                 if idx + 1 >= len(raw_args):
@@ -255,6 +256,13 @@ def validate_secagent_args(
                 return ValidationResult(
                     ok=False,
                     error=f"Output path '{val}' must stay inside the session workspace.",
+                )
+            if flag != "--output-dir" and (
+                out_path.resolve() == session_dir.resolve() or out_path.is_dir()
+            ):
+                return ValidationResult(
+                    ok=False,
+                    error=f"Output path '{val}' must be a file path inside the session workspace, not a directory.",
                 )
             sanitized.extend([flag, str(out_path.relative_to(session_dir))])
             idx += 1
@@ -456,7 +464,12 @@ def _handle_serve_in_sandbox(
     grid.add_row("Dashboard", f"[bold cyan]{escape(url)}[/]")
     grid.add_row(
         "Note",
-        "Inspect the Trace Waterfall, OWASP Breakdown, and Baseline Diff at the live URL above.",
+        "Inspect the Trace Waterfall, OWASP Breakdown, and Baseline Diff at the live URL above."
+        if not any(
+            f in validated.args
+            for f in ("--report", "-r", "--trace", "-t", "--baseline", "-b", "--port")
+        )
+        else "Hosted demo serves preset views; use 'cat <file>' to inspect local session artifacts.",
     )
     console.print(
         Panel(
@@ -518,6 +531,11 @@ def _run_secagent_inprocess(
     from secagent.cli import app as cli_app
 
     prev_cwd = Path.cwd()
+    prev_pythonpath = os.environ.get("PYTHONPATH")
+    required_pp = [str(repo_root), str(repo_root / "src")]
+    existing_pp = [p for p in (prev_pythonpath or "").split(os.pathsep) if p]
+    os.environ["PYTHONPATH"] = os.pathsep.join(dict.fromkeys([*required_pp, *existing_pp]))
+
     alarm_supported = hasattr(signal, "SIGALRM")
     prev_handler = None
     if alarm_supported:
@@ -550,6 +568,10 @@ def _run_secagent_inprocess(
             signal.alarm(0)
             if prev_handler is not None:
                 signal.signal(signal.SIGALRM, prev_handler)
+        if prev_pythonpath is None:
+            os.environ.pop("PYTHONPATH", None)
+        else:
+            os.environ["PYTHONPATH"] = prev_pythonpath
         os.chdir(prev_cwd)
 
 
@@ -686,6 +708,8 @@ def run_interactive_shell(*, repo_root: Path = REPO_ROOT) -> int:
                 console.print(
                     f"[red]Command timed out after {COMMAND_TIMEOUT_SECONDS}s in demo sandbox.[/]"
                 )
+            except Exception as exc:
+                console.print(f"[red]Command failed: {escape(str(exc))}[/]")
 
 
 if __name__ == "__main__":
