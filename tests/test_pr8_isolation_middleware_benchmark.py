@@ -124,7 +124,7 @@ app = App()
         else:
             os.environ.pop("PYTHONPATH", None)
 
-    assert res.exit_code == 0, res.stdout
+    assert res.exit_code == 0, f"stdout={res.stdout}\nstderr={res.stderr}"
     assert "untrusted_iso_agent" not in sys.modules
     pids = [line.strip() for line in marker_file.read_text(encoding="utf-8").splitlines() if line]
     assert pids and all(pid != host_pid for pid in pids), f"Imported in host PID {host_pid}: {pids}"
@@ -586,7 +586,7 @@ app = App()
         else:
             os.environ.pop("PYTHONPATH", None)
 
-    assert res.exit_code == 0, res.stdout
+    assert res.exit_code == 0, f"stdout={res.stdout}\nstderr={res.stderr}"
     payload = json.loads(res.stdout)
     probe_out = payload["traces"][0]["spans"][0]["output_result"]
     assert probe_out["socketpair_works"] is True
