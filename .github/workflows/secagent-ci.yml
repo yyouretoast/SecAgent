@@ -114,7 +114,7 @@ jobs:
           MCP_CODE=$?
           set -e
           test "$MCP_CODE" -eq 1
-          /tmp/secagent-core-venv/bin/secagent generate --output-dir /tmp/core_gen --quiet
+          /tmp/secagent-core-venv/bin/secagent generate --output-dir /tmp/core_gen
           /tmp/secagent-core-venv/bin/secagent fuzz --iterations 3 --output-dir /tmp/core_fuzz --quiet
           set +e
           /tmp/secagent-core-venv/bin/secagent serve --report /tmp/core_report.json

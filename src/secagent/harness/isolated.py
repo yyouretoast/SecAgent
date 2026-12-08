@@ -124,25 +124,27 @@ def introspect_isolated(
             ) from exc
 
         if resp_file.is_file():
-            payload = json.loads(resp_file.read_text(encoding="utf-8"))
-            if payload.get("status") == "ok":
-                tools = [
-                    ToolMetadata(
-                        name=str(item["name"]),
-                        description=str(item.get("description") or ""),
-                        parameters=dict(item.get("parameters") or {}),
-                        permission_tier=str(item.get("permission_tier") or "read"),
-                        parameter_metadata=dict(item.get("parameter_metadata") or {}),
-                        tier_source=str(item.get("tier_source") or "default"),
+            raw_resp = resp_file.read_text(encoding="utf-8").strip()
+            if raw_resp:
+                payload = json.loads(raw_resp)
+                if payload.get("status") == "ok":
+                    tools = [
+                        ToolMetadata(
+                            name=str(item["name"]),
+                            description=str(item.get("description") or ""),
+                            parameters=dict(item.get("parameters") or {}),
+                            permission_tier=str(item.get("permission_tier") or "read"),
+                            parameter_metadata=dict(item.get("parameter_metadata") or {}),
+                            tier_source=str(item.get("tier_source") or "default"),
+                        )
+                        for item in (payload.get("tools") or [])
+                    ]
+                    return (
+                        tools,
+                        bool(payload.get("is_runnable", False)),
+                        str(payload.get("source_fingerprint") or "isolated"),
                     )
-                    for item in (payload.get("tools") or [])
-                ]
-                return (
-                    tools,
-                    bool(payload.get("is_runnable", False)),
-                    str(payload.get("source_fingerprint") or "isolated"),
-                )
-            _raise_worker_error(payload, stderr)
+                _raise_worker_error(payload, stderr)
         raise RuntimeError(
             f"Isolated introspection exited with {proc.returncode}: {stderr.strip()}"
         )
@@ -240,10 +242,12 @@ def run_isolated_scenarios(
             ]
 
         if resp_file.is_file():
-            payload = json.loads(resp_file.read_text(encoding="utf-8"))
-            if payload.get("status") == "ok":
-                return list(payload.get("traces") or [])
-            _raise_worker_error(payload, stderr)
+            raw_resp = resp_file.read_text(encoding="utf-8").strip()
+            if raw_resp:
+                payload = json.loads(raw_resp)
+                if payload.get("status") == "ok":
+                    return list(payload.get("traces") or [])
+                _raise_worker_error(payload, stderr)
 
         raise RuntimeError(f"Isolated worker exited with {proc.returncode}: {stderr.strip()}")
 

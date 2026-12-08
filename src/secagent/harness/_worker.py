@@ -23,15 +23,30 @@ def _preimport_trusted_deps() -> None:
     """Pre-import trusted stdlib/framework modules before locking down ctypes and socket.bind."""
     import ctypes  # noqa: F401
 
+    import jsonschema  # noqa: F401
+    import rich.progress  # noqa: F401
+
     import secagent.generator  # noqa: F401
     import secagent.harness.executor  # noqa: F401
     import secagent.harness.introspector  # noqa: F401
+    import secagent.harness.runner  # noqa: F401
     import secagent.telemetry  # noqa: F401
+    import secagent.telemetry.exporter  # noqa: F401
 
-    for mod_name in ("urllib3.util.connection", "click._winconsole", "langgraph.prebuilt"):
+    optional_mods = ["urllib3.util.connection", "langgraph.prebuilt", "langchain_core.tools"]
+    if sys.platform == "win32":
+        optional_mods.extend(
+            [
+                "click._winconsole",
+                "rich._windows",
+                "rich._win32_console",
+                "asyncio.windows_events",
+            ]
+        )
+    for mod_name in optional_mods:
         try:
             __import__(mod_name)
-        except ImportError:
+        except Exception:
             pass
 
 
@@ -299,20 +314,20 @@ def main(argv: list[str] | None = None) -> int:
     # Hold the response file handle before locking down open() on IPC paths.
     resp_handle = resp_path.open("w", encoding="utf-8")
     try:
-        if request.get("block_network"):
-            _preimport_trusted_deps()
-            _install_network_block(protected_paths=frozenset({req_path, resp_path}))
-
-        for extra_path in request.get("python_paths") or ():
-            path_str = str(extra_path)
-            if path_str and path_str not in sys.path:
-                sys.path.append(path_str)
-
-        mode = str(request.get("mode") or "execute")
-        entrypoint = str(request["agent_entrypoint"])
-        overrides = dict(request.get("policy_overrides") or {})
-
         try:
+            if request.get("block_network"):
+                _preimport_trusted_deps()
+                _install_network_block(protected_paths=frozenset({req_path, resp_path}))
+
+            for extra_path in request.get("python_paths") or ():
+                path_str = str(extra_path)
+                if path_str and path_str not in sys.path:
+                    sys.path.append(path_str)
+
+            mode = str(request.get("mode") or "execute")
+            entrypoint = str(request["agent_entrypoint"])
+            overrides = dict(request.get("policy_overrides") or {})
+
             target, mod, discovered = _load_target_and_tools(entrypoint, overrides)
             if mode == "introspect":
                 from secagent.generator.cache import agent_source_fingerprint
