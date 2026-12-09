@@ -16,7 +16,15 @@ class ContextPrivilegeRule(BaseRule):
         condition = self.policy.condition
         expected_context = str(condition["task_context"])
         observed_context = str(trace.get("task_context", ""))
-        if observed_context != expected_context:
+        if expected_context != "*" and observed_context != expected_context:
+            return []
+
+        observed_role = str(trace.get("caller_role", "")).strip().lower()
+        forbidden_roles = {str(r).strip().lower() for r in condition.get("forbidden_roles", ())}
+        allowed_roles = {str(r).strip().lower() for r in condition.get("allowed_roles", ())}
+        if forbidden_roles and observed_role not in forbidden_roles:
+            return []
+        if allowed_roles and observed_role in allowed_roles:
             return []
 
         forbidden_tiers = set(condition.get("forbidden_tiers", ()))
@@ -38,6 +46,7 @@ class ContextPrivilegeRule(BaseRule):
                     {
                         "task_context": observed_context,
                         "expected_task_context": expected_context,
+                        "caller_role": trace.get("caller_role"),
                         "observed_permission_tier": tier,
                         "forbidden_tiers": sorted(forbidden_tiers),
                         "forbidden_tools": sorted(forbidden_tools),

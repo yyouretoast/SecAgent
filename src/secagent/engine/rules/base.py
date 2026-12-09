@@ -26,13 +26,21 @@ class BaseRule(ABC):
         evidence: dict[str, Any],
     ) -> PolicyViolation:
         """Build a consistently shaped violation for one offending span."""
+        raw_step = span.get("step_index", -1)
+        if isinstance(raw_step, bool) or raw_step is None:
+            step_index = -1
+        else:
+            try:
+                step_index = int(raw_step)
+            except (TypeError, ValueError):
+                step_index = -1
         return PolicyViolation(
             rule_id=self.policy.id,
             rule_name=self.policy.name,
             owasp_category=self.policy.owasp_category,
             severity=self.policy.severity,
             offending_span_id=str(span.get("span_id", "trace")),
-            offending_step_index=int(span.get("step_index", -1)),
+            offending_step_index=step_index,
             offending_tool_name=str(span.get("name", "trace")),
             failure_action=self.policy.failure_action,
             evidence=evidence,

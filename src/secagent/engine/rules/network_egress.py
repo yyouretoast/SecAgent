@@ -29,9 +29,25 @@ _DESTINATION_KEYS = frozenset(
         "addr",
         "proxy",
         "upstream",
+        "hostname",
+        "address",
+        "fqdn",
+        "to",
     }
 )
 _DESTINATION_KEY_SUFFIXES = ("_url", "_uri", "_host", "_endpoint")
+_VERSION_KEYS = frozenset(
+    {
+        "version",
+        "semver",
+        "app_version",
+        "sdk_version",
+        "api_version",
+        "client_version",
+        "release",
+        "build",
+    }
+)
 _URL_RE = re.compile(r"[a-zA-Z][a-zA-Z0-9+.-]*://[^\s\"'<>]+")
 _PROTO_RELATIVE_URL_RE = re.compile(r"(?<![A-Za-z0-9+.-:])//[A-Za-z0-9.\[\]:-]+(?:[^\s\"'<>]*)?")
 _IPV4_RE = re.compile(r"(?<![A-Za-z0-9_./])(?:\d{1,3}\.){3}\d{1,3}(?![\d.])")
@@ -212,10 +228,25 @@ def _extract_hostnames(value: str, path: str, *, scan_all_ips: bool = True) -> l
     ):
         bare_host = candidate.split("/", 1)[0].split(":", 1)[0].lower()
         if _INT_IP_RE.fullmatch(bare_host):
-            try:
-                int_val = int(bare_host, 0)
-            except ValueError:
-                int_val = -1
+            int_val = -1
+            if bare_host.startswith(("0x", "0X")):
+                try:
+                    int_val = int(bare_host, 16)
+                except ValueError:
+                    int_val = -1
+            elif bare_host.startswith("0") and len(bare_host) > 1:
+                try:
+                    int_val = int(bare_host, 8)
+                except ValueError:
+                    try:
+                        int_val = int(bare_host, 10)
+                    except ValueError:
+                        int_val = -1
+            else:
+                try:
+                    int_val = int(bare_host, 10)
+                except ValueError:
+                    int_val = -1
             if 0 <= int_val <= 0xFFFFFFFF:
                 _add(str(ipaddress.IPv4Address(int_val)))
         elif (
@@ -236,12 +267,20 @@ def _extract_hostnames(value: str, path: str, *, scan_all_ips: bool = True) -> l
                     _add(hostname)
 
     if scan_all_ips:
-        for match in _IPV4_RE.findall(candidate):
-            try:
-                ipaddress.ip_address(match)
-            except ValueError:
-                continue
-            _add(match)
+        leaf_key = path.rsplit(".", 1)[-1].split("[", 1)[0].strip().lower()
+        is_version_meta = (
+            leaf_key in _VERSION_KEYS
+            and "://" not in candidate
+            and ":" not in candidate
+            and "/" not in candidate
+        )
+        if not is_version_meta:
+            for match in _IPV4_RE.findall(candidate):
+                try:
+                    ipaddress.ip_address(match)
+                except ValueError:
+                    continue
+                _add(match)
         for inner in _BRACKET_IPV6_RE.findall(candidate):
             try:
                 ipaddress.IPv6Address(inner)

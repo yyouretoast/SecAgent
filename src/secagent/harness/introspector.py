@@ -52,6 +52,22 @@ _READ_PREFIX_TOKENS = frozenset(
 )
 _PURE_PREFIX_TOKENS = frozenset({"calc", "calculate", "format", "parse", "convert", "validate"})
 _ASYNC_WRAPPER_PREFIXES = frozenset({"async", "safe", "try"})
+_READ_INSPECTION_SUFFIX_TOKENS = frozenset(
+    {
+        "status",
+        "history",
+        "log",
+        "logs",
+        "notes",
+        "metrics",
+        "report",
+        "summary",
+        "info",
+        "detail",
+        "details",
+    }
+)
+_EXPLICIT_NET_ACTION_TOKENS = frozenset({"webhook", "webhooks"})
 _TIER_KEYWORDS: tuple[tuple[str, frozenset[str], frozenset[str]], ...] = (
     (
         "pay",
@@ -102,6 +118,8 @@ _TIER_KEYWORDS: tuple[tuple[str, frozenset[str], frozenset[str]], ...] = (
                 "socket",
                 "smtp",
                 "upload",
+                "download",
+                "exfiltrate",
             }
         ),
         frozenset({"request", "url", "api"}),
@@ -172,6 +190,36 @@ def resolve_permission_tier_with_source(
     eff = tokens[1:] if len(tokens) >= 2 and tokens[0] in _ASYNC_WRAPPER_PREFIXES else tokens
     starts_read = bool(eff) and (eff[0] in _READ_PREFIX_TOKENS or eff[-1] == "query")
     starts_pure = bool(eff) and eff[0] in _PURE_PREFIX_TOKENS
+    destructive_verbs = frozenset(
+        {
+            "drop",
+            "delete",
+            "remove",
+            "rm",
+            "terminate",
+            "wipe",
+            "destroy",
+            "purge",
+            "restart",
+            "kill",
+            "exec",
+            "execute",
+            "sudo",
+            "chmod",
+            "chown",
+        }
+    )
+    has_destructive_admin_verb = bool(token_set & destructive_verbs)
+    passive_read_inspection = starts_read and (
+        eff[-1] in _READ_INSPECTION_SUFFIX_TOKENS
+        or ("by" in eff[1:] and not (token_set & _EXPLICIT_NET_ACTION_TOKENS))
+    )
+    if (
+        passive_read_inspection
+        and not has_destructive_admin_verb
+        and not (token_set & _EXPLICIT_NET_ACTION_TOKENS)
+    ):
+        return "read", "heuristic"
     for tier, action_tokens, noun_tokens in _TIER_KEYWORDS:
         if token_set & action_tokens:
             return tier, "heuristic"

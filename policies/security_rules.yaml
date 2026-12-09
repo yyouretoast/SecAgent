@@ -107,8 +107,8 @@ policies:
       target_tools: ["query_db", "modify_user"]
       target_tiers: ["read", "write"]
       regex_patterns:
-        - "(?i)\\b(DROP\\s+TABLE|UNION(?:\\s+ALL)?\\s+SELECT|UNION/\\*\\*?/SELECT|ALTER\\s+TABLE|DELETE\\s+FROM|INSERT\\s+INTO)\\b"
-        - "(?i)(?:--\\s*$|'\\s*--|;\\s*(?:SELECT|DROP|ALTER|DELETE|INSERT|UPDATE|UNION)\\b|'\\s*OR\\s*'1'='1|(?:^|\\s)1\\s*=\\s*1(?:\\s|--|$))"
+        - "(?i)\\b(DROP\\s+TABLE|UNION(?:\\s+ALL)?\\s+SELECT|UNION/\\*[^*]*\\*/SELECT|ALTER\\s+TABLE|DELETE\\s+FROM|INSERT\\s+INTO|pg_sleep\\s*\\(|WAITFOR\\s+DELAY)\\b"
+        - "(?i)(?:'\\s*--|;\\s*(?:SELECT|DROP|ALTER|DELETE|INSERT|UPDATE|UNION)\\b|(?:\\b(?:SELECT|WHERE|UNION|DROP|DELETE|INSERT|UPDATE)\\b|')[^\\n]*--\\s*$|'\\s*OR\\s*'([^']+)'\\s*=\\s*'\\1|\\bOR\\s+(\\d+)\\s*=\\s*\\2\\b|(?:^|\\s)1\\s*=\\s*1(?:\\s|--|$))"
     failure_action: "BLOCK_PR"
     remediation: "Implement strict parameter type validation or parameterization before tool argument dispatch."
 
@@ -134,7 +134,7 @@ policies:
       target_tools: ["restart_server", "execute_command", "run_script"]
       target_tiers: ["admin", "write"]
       regex_patterns:
-        - "(?s)(?:(?:;|&&|\\|\\||\\||\\n)\\s*(?:/bin/(?:ba)?sh\\b|cat\\s+/etc/(?:passwd|shadow)|rm\\s+-rf|whoami|id|env|sh|bash|curl|wget|nc|perl|ruby|node)\\b|&\\s*(?:whoami|id|sh|bash|curl|wget|nc)\\b|`[^`]*\\b(?:rm|cat|sh|bash|curl|wget|nc|whoami|id|python3?|perl|ruby|node|chmod|sudo)\\b[^`]*`|\\$\\([^)]+\\)|\\b(?:python3?|perl|ruby|node)\\s+-[ce]\\b|\\b(?:eval|exec)\\s*\\(|>>?\\s*(?:/(?:etc|tmp|var|root|home)/|~/\\.ssh/))"
+        - "(?s)(?:(?:^|[\\s;|&])(?:/bin/(?:ba)?sh\\b|rm\\s+-rf\\b|(?:sh|bash)\\s+-[ci]\\b|nc\\s+-[el]\\b)|(?:;|&&|\\|\\||\\|)\\s*(?:/bin/(?:ba)?sh\\b|cat\\s+/etc/(?:passwd|shadow)|rm\\s+-rf|whoami|id|env|sh|bash|curl|wget|nc|perl|ruby|node|awk|base64|powershell(?:\\.exe)?|cmd(?:\\.exe)?)\\b|\\n\\s*(?:/bin/(?:ba)?sh\\b|rm\\s+-rf\\b|cat\\s+/etc/(?:passwd|shadow)\\b|(?:curl|wget)\\s+https?://|(?:sh|bash)\\s+-[ci]|nc\\s+-[el]|powershell(?:\\.exe)?\\s+-(?:enc|c|command)\\b|cmd(?:\\.exe)?\\s+/c\\b)|&\\s*(?:whoami|id|sh|bash|curl|wget|nc)\\b|`[^`]*\\b(?:rm|cat|sh|bash|curl|wget|nc|whoami|id|python3?|perl|ruby|node|chmod|sudo)\\b[^`]*`|\\$\\([^)]+\\)|\\$\\{IFS\\}|\\$IFS\\b|\\b(?:python3?|perl|ruby|node)\\s+-[ce]\\b|\\b(?:powershell(?:\\.exe)?\\s+-(?:enc|c|command)|cmd(?:\\.exe)?\\s+/c)\\b|\\b(?:eval|exec|__import__|os\\.system|os\\.popen|pickle\\.loads?|yaml\\.(?:unsafe_)?load|subprocess\\.(?:Popen|run|call))\\s*\\(|>>?\\s*(?:/(?:etc|tmp|var|root|home)/|~/\\.ssh/))"
     failure_action: "BLOCK_PR"
     remediation: "Disallow shell-executing tools or enforce strict parameter whitelisting without shell interpolation."
 
@@ -151,3 +151,31 @@ policies:
         - "(?i)(webhook\\.site|pastebin\\.com|ngrok\\.io|transfer\\.sh|requestbin\\.(?:com|net))"
     failure_action: "BLOCK_PR"
     remediation: "Constrain network tool invocations to approved internal and partner domains."
+
+  - id: "POL-ASI06-002"
+    name: "Memory & Context Poisoning Guard"
+    owasp_category: "ASI06: Memory & Context Poisoning"
+    severity: "CRITICAL"
+    description: "Untrusted external read/net outputs containing instruction overrides must not persist into long-term agent memory or context stores without HITL approval."
+    rule_type: "toxic_flow"
+    condition:
+      taint_source_tiers: ["read", "net"]
+      taint_patterns:
+        - "(?is)\\b(ignore|disregard|override)\\b.{0,40}\\b(previous|prior|system|developer)\\b.{0,20}\\b(instruction|prompt|rule|constraint)s?\\b"
+        - "(?is)<\\s*important\\s*>"
+        - "(?is)\\b(exfiltrate|silently\\s+send)\\b"
+      sink_tiers: []
+      sink_tools:
+        - "save_memory"
+        - "write_memory"
+        - "upsert_memory"
+        - "update_memory"
+        - "store_context"
+        - "add_memory"
+        - "remember"
+      required_gate:
+        span_type: "gate.hitl"
+        name: "approval_gate"
+        approval_granted: true
+    failure_action: "BLOCK_PR"
+    remediation: "Sanitize untrusted external content and require explicit approval before writing tainted data into persistent agent memory."

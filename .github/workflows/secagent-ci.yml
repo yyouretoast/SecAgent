@@ -60,6 +60,7 @@ jobs:
           output_report: "report.json"
           output_markdown: "comment.md"
           output_sarif: "report.sarif"
+          post_comment: ${{ matrix.python-version == '3.11' }}
 
       - name: Verify Vulnerable Agent Blocks Security Gate
         run: |
@@ -147,7 +148,7 @@ jobs:
 
       - name: Run Windows Sandbox & Engine Tests
         run: |
-          uv run pytest tests/test_pr8_isolation_middleware_benchmark.py tests/test_engine_hardening.py tests/test_action.py -v
+          uv run pytest tests/test_pr8_isolation_middleware_benchmark.py tests/test_engine_hardening.py tests/test_action.py tests/test_phase5_core_hardening.py tests/test_phase5_ci_sdk_mcp.py -v
 
   gate-summary:
     name: OWASP Policy Invariants & Action Gate

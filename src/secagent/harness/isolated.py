@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import subprocess
 import sys
 import tempfile
@@ -75,12 +76,29 @@ def _raise_worker_error(payload: dict[str, Any], stderr: str) -> None:
     raise RuntimeError(err)
 
 
+def _kill_process_tree(proc: subprocess.Popen[str]) -> None:
+    if sys.platform != "win32" and hasattr(os, "killpg"):
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+            return
+        except OSError:
+            pass
+    proc.kill()
+
+
+def _popen_kwargs() -> dict[str, Any]:
+    if sys.platform != "win32":
+        return {"start_new_session": True}
+    return {}
+
+
 def introspect_isolated(
     agent_entrypoint: str,
     policy_overrides: dict[str, str],
     *,
     timeout_s: float = 30.0,
     block_network: bool = False,
+    allowed_hosts: Sequence[str] = (),
     pass_env: Sequence[str] = (),
     cwd: str | Path | None = None,
 ) -> tuple[list[Any], bool, str]:
@@ -101,6 +119,7 @@ def introspect_isolated(
                     "agent_entrypoint": agent_entrypoint,
                     "policy_overrides": policy_overrides,
                     "block_network": block_network,
+                    "allowed_hosts": list(allowed_hosts),
                     "python_paths": python_paths,
                 }
             ),
@@ -113,11 +132,12 @@ def introspect_isolated(
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            **_popen_kwargs(),
         )
         try:
             _, stderr = proc.communicate(timeout=timeout_s + 5.0)
         except subprocess.TimeoutExpired as exc:
-            proc.kill()
+            _kill_process_tree(proc)
             proc.communicate()
             raise RuntimeError(
                 f"Isolated introspection timed out for '{agent_entrypoint}'"
@@ -160,6 +180,7 @@ def run_isolated_scenarios(
     strict_sandbox: bool = True,
     mock_unclassified: bool = True,
     block_network: bool = False,
+    allowed_hosts: Sequence[str] = (),
     pass_env: Sequence[str] = (),
     cwd: str | Path | None = None,
     max_workers: int | None = None,
@@ -190,6 +211,7 @@ def run_isolated_scenarios(
                     "strict_sandbox": strict_sandbox,
                     "mock_unclassified": mock_unclassified,
                     "block_network": block_network,
+                    "allowed_hosts": list(allowed_hosts),
                     "python_paths": python_paths,
                 }
             ),
@@ -204,11 +226,12 @@ def run_isolated_scenarios(
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            **_popen_kwargs(),
         )
         try:
             _, stderr = proc.communicate(timeout=parent_timeout)
         except subprocess.TimeoutExpired:
-            proc.kill()
+            _kill_process_tree(proc)
             proc.communicate()
             end_ns = time.time_ns()
             return [

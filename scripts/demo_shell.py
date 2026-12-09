@@ -27,6 +27,7 @@ from secagent.ui import render_welcome_banner
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_DASHBOARD_URL = "https://secagent.streamlit.app"
 COMMAND_TIMEOUT_SECONDS = 45
+IDLE_TIMEOUT_SECONDS = int(os.environ.get("SECAGENT_DEMO_IDLE_TIMEOUT", "600") or "600")
 
 ALLOWED_SUBCOMMANDS = frozenset({"scan", "test", "scan-mcp", "fuzz", "generate", "serve"})
 ALLOWED_AGENT_MODULES = frozenset(
@@ -180,7 +181,7 @@ def validate_secagent_args(
         return ValidationResult(ok=True, args=(), subcommand=None)
 
     first = raw_args[0]
-    if first in {"--help", "-h", "--version"} and len(raw_args) == 1:
+    if first in {"--help", "-h", "--version", "-V"} and len(raw_args) == 1:
         return ValidationResult(ok=True, args=(first,), subcommand=None)
 
     if first not in ALLOWED_SUBCOMMANDS:
@@ -227,6 +228,23 @@ def validate_secagent_args(
             idx += 1
             continue
 
+        if flag in {"--port", "-p"} and subcommand == "serve":
+            val = inline_val
+            if val is None:
+                if idx + 1 >= len(raw_args):
+                    return ValidationResult(ok=False, error=f"Missing port for {flag}.")
+                idx += 1
+                val = raw_args[idx]
+            try:
+                port_num = int(val)
+            except ValueError:
+                return ValidationResult(ok=False, error=f"Invalid port for {flag}: {val}")
+            if port_num < 1 or port_num > 65535:
+                return ValidationResult(ok=False, error=f"{flag} must be between 1 and 65535.")
+            sanitized.extend([flag, str(port_num)])
+            idx += 1
+            continue
+
         if flag in _INPUT_PATH_FLAGS:
             val = inline_val
             if val is None:
@@ -257,7 +275,10 @@ def validate_secagent_args(
                     ok=False,
                     error=f"Output path '{val}' must stay inside the session workspace.",
                 )
-            if flag != "--output-dir" and (
+            is_output_dir_flag = flag == "--output-dir" or (
+                flag == "-o" and subcommand in {"generate", "fuzz"}
+            )
+            if not is_output_dir_flag and (
                 out_path.resolve() == session_dir.resolve() or out_path.is_dir()
             ):
                 return ValidationResult(
@@ -280,6 +301,11 @@ def validate_secagent_args(
                 return ValidationResult(
                     ok=False,
                     error="--pin-file path must stay inside the session workspace.",
+                )
+            if pin_path.resolve() == session_dir.resolve() or pin_path.is_dir():
+                return ValidationResult(
+                    ok=False,
+                    error="--pin-file path must be a file path inside the session workspace, not a directory.",
                 )
             sanitized.extend([flag, str(pin_path.relative_to(session_dir))])
             idx += 1
@@ -357,17 +383,6 @@ def validate_secagent_args(
                 int(val)
             except ValueError:
                 return ValidationResult(ok=False, error=f"Invalid integer for --seed: {val}")
-            sanitized.extend([flag, val])
-            idx += 1
-            continue
-
-        if flag in {"--port"} and subcommand == "serve":
-            val = inline_val
-            if val is None:
-                if idx + 1 >= len(raw_args):
-                    return ValidationResult(ok=False, error="Missing port for --port.")
-                idx += 1
-                val = raw_args[idx]
             sanitized.extend([flag, val])
             idx += 1
             continue
@@ -575,6 +590,31 @@ def _run_secagent_inprocess(
         os.chdir(prev_cwd)
 
 
+class _IdleTimeoutError(Exception):
+    """Raised when an interactive demo session remains idle beyond IDLE_TIMEOUT_SECONDS."""
+
+
+def _read_shell_line(prompt: str, *, idle_timeout_s: int = IDLE_TIMEOUT_SECONDS) -> str:
+    """Read a line from stdin with POSIX SIGALRM idle-inactivity enforcement."""
+    alarm_supported = idle_timeout_s > 0 and hasattr(signal, "SIGALRM")
+    prev_handler = None
+    if alarm_supported:
+
+        def _on_idle_timeout(_signum: int, _frame: object) -> None:
+            raise _IdleTimeoutError()
+
+        prev_handler = signal.getsignal(signal.SIGALRM)
+        signal.signal(signal.SIGALRM, _on_idle_timeout)
+        signal.alarm(idle_timeout_s)
+    try:
+        return input(prompt)
+    finally:
+        if alarm_supported:
+            signal.alarm(0)
+            if prev_handler is not None:
+                signal.signal(signal.SIGALRM, prev_handler)
+
+
 def run_interactive_shell(*, repo_root: Path = REPO_ROOT) -> int:
     """Run the interactive restricted SecAgent PTY shell."""
     try:
@@ -624,7 +664,12 @@ def run_interactive_shell(*, repo_root: Path = REPO_ROOT) -> int:
         while True:
             sys.stdout.flush()
             try:
-                raw = input("secagent> ").strip()
+                raw = _read_shell_line("secagent> ").strip()
+            except _IdleTimeoutError:
+                console.print(
+                    f"\n[dim]Session closed after {IDLE_TIMEOUT_SECONDS}s of inactivity.[/]"
+                )
+                return 0
             except (EOFError, KeyboardInterrupt):
                 console.print("\n[dim]Session closed.[/]")
                 return 0

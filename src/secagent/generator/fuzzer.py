@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import inspect
+import re
 import types
-from typing import Annotated, Any, Union, get_args, get_origin
+from typing import Annotated, Any, Literal, Union, get_args, get_origin
+
+_PARAM_TOKEN_RE = re.compile(r"[A-Z]+(?=[A-Z][a-z]|\d|$)|[A-Z]?[a-z]+|\d+")
 
 
 class SchemaDirectedFuzzer:
@@ -82,6 +85,14 @@ class SchemaDirectedFuzzer:
             )
         return False
 
+    @classmethod
+    def _matches_target(cls, param_name: str, targets: set[str]) -> bool:
+        lowered = param_name.lower()
+        if lowered in targets:
+            return True
+        tokens = [tok.lower() for tok in _PARAM_TOKEN_RE.findall(param_name)]
+        return any(tok in targets for tok in tokens)
+
     def build_arguments(
         self,
         tool: Any,
@@ -90,7 +101,7 @@ class SchemaDirectedFuzzer:
         *,
         fallback_to_any_string: bool = False,
     ) -> dict[str, Any]:
-        """Return arguments matching the known tool schema; inject only into a matching field."""
+        """Return arguments matching the known tool schema; inject into matching fields."""
         specs = self._parameter_specs(tool)
         arguments = {
             name: self._valid_value(spec)
@@ -106,17 +117,15 @@ class SchemaDirectedFuzzer:
             is_array = self._is_array(annotation) or self._spec_has_json_type(spec, "array")
             if is_string and first_string_param is None:
                 first_string_param = name
-            if name.lower() in targets:
+            if self._matches_target(name, targets):
                 if isinstance(payload, list) and is_array:
                     arguments[name] = list(payload)
                     injected = True
-                    break
-                if is_string:
+                elif is_string:
                     arguments[name] = (
                         ",".join(str(x) for x in payload) if isinstance(payload, list) else payload
                     )
                     injected = True
-                    break
         if not injected and fallback_to_any_string and first_string_param is not None:
             arguments[first_string_param] = (
                 ",".join(str(x) for x in payload) if isinstance(payload, list) else payload
@@ -137,6 +146,8 @@ class SchemaDirectedFuzzer:
         origin = get_origin(annotation)
         if origin is Annotated:
             return cls._is_string(get_args(annotation)[0])
+        if origin is Literal:
+            return any(isinstance(choice, str) for choice in get_args(annotation))
         if origin in (Union, types.UnionType):
             return any(
                 cls._is_string(choice)
@@ -144,6 +155,35 @@ class SchemaDirectedFuzzer:
                 if choice is not type(None)
             )
         return False
+
+    @classmethod
+    def _resolve_refs(
+        cls,
+        spec: dict[str, Any],
+        defs: dict[str, Any],
+        _seen: frozenset[str] = frozenset(),
+    ) -> dict[str, Any]:
+        ref = spec.get("$ref")
+        if isinstance(ref, str) and ref.startswith(("#/$defs/", "#/definitions/")):
+            ref_name = ref.rsplit("/", 1)[-1]
+            if ref_name in defs and ref_name not in _seen and isinstance(defs[ref_name], dict):
+                merged = {**defs[ref_name], **{k: v for k, v in spec.items() if k != "$ref"}}
+                return cls._resolve_refs(merged, defs, _seen | {ref_name})
+        out = dict(spec)
+        for key in ("anyOf", "oneOf", "allOf"):
+            if isinstance(out.get(key), list):
+                out[key] = [
+                    cls._resolve_refs(v, defs, _seen) if isinstance(v, dict) else v
+                    for v in out[key]
+                ]
+        if isinstance(out.get("items"), dict):
+            out["items"] = cls._resolve_refs(out["items"], defs, _seen)
+        if isinstance(out.get("properties"), dict):
+            out["properties"] = {
+                k: cls._resolve_refs(v, defs, _seen) if isinstance(v, dict) else v
+                for k, v in out["properties"].items()
+            }
+        return out
 
     @classmethod
     def _parameter_specs(cls, tool: Any) -> dict[str, dict[str, Any]]:
@@ -157,9 +197,13 @@ class SchemaDirectedFuzzer:
         if schema_model is not None:
             try:
                 schema = schema_model.model_json_schema()
+                defs = {
+                    **(schema.get("$defs") or {}),
+                    **(schema.get("definitions") or {}),
+                }
                 required = set(schema.get("required", []))
                 return {
-                    name: {**details, "required": name in required}
+                    name: {**cls._resolve_refs(details, defs), "required": name in required}
                     for name, details in schema.get("properties", {}).items()
                 }
             except (AttributeError, TypeError, ValueError):
@@ -258,14 +302,33 @@ class SchemaDirectedFuzzer:
                 value = min(value, upper)
             return int(value)
         if annotation in (float, "float") or json_type == "number":
-            return spec.get("minimum", spec.get("ge", 1.0))
+            lower = spec.get("minimum", spec.get("ge", 1.0))
+            upper = spec.get("maximum", spec.get("le"))
+            value = float(lower) if isinstance(lower, (int, float)) else 1.0
+            if isinstance(upper, (int, float)):
+                value = min(value, float(upper))
+            return value
         if annotation in (bool, "bool") or json_type == "boolean":
             return False
         if annotation in (bytes, "bytes"):
             return b""
         if annotation in (list, "list") or json_type == "array":
+            min_items = int(spec.get("minItems") or 0)
+            item_spec = spec.get("items")
+            if min_items > 0 and isinstance(item_spec, dict):
+                return [cls._valid_value(item_spec) for _ in range(min_items)]
             return []
         if annotation in (dict, "dict") or json_type == "object":
+            props = spec.get("properties")
+            req = (
+                set(spec.get("required") or []) if isinstance(spec.get("required"), list) else set()
+            )
+            if isinstance(props, dict) and req:
+                return {
+                    k: cls._valid_value(v)
+                    for k, v in props.items()
+                    if k in req and isinstance(v, dict)
+                }
             return {}
         if isinstance(annotation, type):
             try:
@@ -276,6 +339,8 @@ class SchemaDirectedFuzzer:
         origin = get_origin(annotation)
         if origin is not None:
             choices = get_args(annotation)
+            if origin is Literal and choices:
+                return choices[0]
             if origin is Annotated and choices:
                 return cls._valid_value({"annotation": choices[0]})
             if origin is list:
@@ -296,5 +361,14 @@ class SchemaDirectedFuzzer:
         if json_type == "string" or annotation in (str, "str"):
             if spec.get("enum"):
                 return spec["enum"][0]
+            fmt = str(spec.get("format") or "").lower()
+            if fmt == "email":
+                return "user@example.com"
+            if fmt in ("uri", "url"):
+                return "https://api.github.com/status"
+            if fmt == "uuid":
+                return "00000000-0000-4000-8000-000000000000"
+            if fmt == "date-time":
+                return "2026-10-05T18:00:00Z"
             return "x" * max(0, spec.get("minLength", 0))
         return None

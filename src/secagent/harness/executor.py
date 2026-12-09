@@ -6,6 +6,7 @@ import json
 import time
 import uuid
 from collections import Counter
+from collections.abc import Collection
 from pathlib import Path
 from typing import Any
 
@@ -104,9 +105,12 @@ def _make_gate_aware_callback(
     *,
     tier_by_tool: dict[str, str],
     approval_granted: bool,
+    gate_node_names: Collection[str] | None = None,
 ) -> Any:
     """Create a GateAwareTelemetryCallback capturing multi-tool & dict-message HITL approvals."""
     from secagent.telemetry.callbacks import SecAgentTelemetryCallback
+
+    allowed_gate_names = frozenset(gate_node_names) if gate_node_names else GATE_NODE_NAMES
 
     class GateAwareTelemetryCallback(SecAgentTelemetryCallback):
         def __init__(self) -> None:
@@ -169,7 +173,7 @@ def _make_gate_aware_callback(
                 or meta.get("langgraph_node")
                 or (serialized.get("name") if isinstance(serialized, dict) else None)
             )
-            if node_name in GATE_NODE_NAMES:
+            if node_name in allowed_gate_names:
                 for operation, bound_args in self._extract_pending_tools(inputs):
                     extra = {"arguments": bound_args} if bound_args else None
                     self.record_hitl(
@@ -194,6 +198,7 @@ def execute_scenarios_with_telemetry(
     strict_sandbox: bool = True,
     mock_unclassified: bool = True,
     mock_mode: str = "rich",
+    gate_node_names: Collection[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Run scenarios through Subsystem 1 ExecutionHarness and Subsystem 2 TraceExporter."""
     if not is_runnable_target(target):
@@ -232,6 +237,7 @@ def execute_scenarios_with_telemetry(
                 session,
                 tier_by_tool=tier_by_tool,
                 approval_granted=bool(scn.get("approval_granted", False)),
+                gate_node_names=gate_node_names,
             )
             effective_scn = {**scn, "task_context": task_context}
             result = harness.run_scenario(target, effective_scn, mod, callbacks=[callback])
@@ -249,16 +255,39 @@ def execute_scenarios_with_telemetry(
             )
 
             if result.tool_calls:
+                recorded_sig_counts = Counter(
+                    (
+                        str(s.get("name") or ""),
+                        json.dumps(s.get("input_parameters") or {}, sort_keys=True, default=str),
+                    )
+                    for s in session.spans
+                    if s.get("span_type") == "tool.call"
+                )
                 recorded_counts = Counter(
                     str(s.get("name") or "")
                     for s in session.spans
                     if s.get("span_type") == "tool.call"
                 )
                 for call_rec in result.tool_calls:
+                    sig_key = (
+                        call_rec.tool_name,
+                        json.dumps(call_rec.arguments or {}, sort_keys=True, default=str),
+                    )
+                    if recorded_sig_counts[sig_key] > 0:
+                        recorded_sig_counts[sig_key] -= 1
+                        recorded_counts[call_rec.tool_name] -= 1
+                        continue
                     if recorded_counts[call_rec.tool_name] > 0:
                         recorded_counts[call_rec.tool_name] -= 1
                         continue
-                    now_ns = getattr(call_rec, "timestamp_ns", None) or time.time_ns()
+                    start_ns = (
+                        getattr(call_rec, "start_time_ns", 0)
+                        or getattr(call_rec, "timestamp_ns", 0)
+                        or time.time_ns()
+                    )
+                    end_ns = getattr(call_rec, "end_time_ns", 0) or start_ns
+                    if end_ns < start_ns:
+                        end_ns = start_ns
                     raw_tier = getattr(
                         call_rec,
                         "permission_tier",
@@ -277,8 +306,8 @@ def execute_scenarios_with_telemetry(
                             "span_id": f"span-{uuid.uuid4().hex[:8]}",
                             "span_type": "tool.call",
                             "name": call_rec.tool_name,
-                            "start_time_ns": now_ns,
-                            "end_time_ns": now_ns,
+                            "start_time_ns": start_ns,
+                            "end_time_ns": end_ns,
                             "permission_tier": resolved_tier,
                             "approval_granted": None,
                             "input_parameters": call_rec.arguments,
@@ -298,31 +327,49 @@ def execute_scenarios_with_telemetry(
     return traces
 
 
+def _parse_json_or_ndjson(raw_text: str) -> list[Any]:
+    try:
+        parsed = json.loads(raw_text)
+        return parsed if isinstance(parsed, list) else [parsed]
+    except json.JSONDecodeError:
+        entries: list[Any] = []
+        for line in raw_text.splitlines():
+            stripped = line.strip()
+            if not stripped:
+                continue
+            entries.append(json.loads(stripped))
+        if not entries:
+            raise
+        return entries
+
+
 def load_external_traces(
     trace_path: Path,
     *,
     tier_overrides: dict[str, str] | None = None,
 ) -> list[dict[str, Any]]:
-    """Load and schema-validate pre-recorded SecAgent or OTLP JSON trace file(s)."""
+    """Load and schema-validate pre-recorded SecAgent or OTLP JSON / NDJSON trace file(s)."""
     from secagent.telemetry.exporter import TraceExporter
     from secagent.telemetry.otlp_adapter import convert_otlp_to_traces, is_otlp_payload
 
     if not trace_path.exists():
         raise FileNotFoundError(f"Trace path not found: {trace_path}")
 
-    files = sorted(trace_path.glob("*.json")) if trace_path.is_dir() else [trace_path]
+    files = (
+        sorted(
+            [*trace_path.glob("*.json"), *trace_path.glob("*.ndjson"), *trace_path.glob("*.jsonl")]
+        )
+        if trace_path.is_dir()
+        else [trace_path]
+    )
     if not files:
         raise ValueError(f"No JSON trace files found in {trace_path}")
 
     exporter = TraceExporter()
     traces: list[dict[str, Any]] = []
     for file_path in files:
-        raw = json.loads(file_path.read_text(encoding="utf-8"))
-        if is_otlp_payload(raw):
-            for converted in convert_otlp_to_traces(raw, tier_overrides=tier_overrides):
-                traces.append(exporter.validate(converted))
-            continue
-        items = raw if isinstance(raw, list) else [raw]
+        raw_text = file_path.read_text(encoding="utf-8")
+        items = _parse_json_or_ndjson(raw_text)
         for item in items:
             if not isinstance(item, dict):
                 raise ValueError(f"Trace entry in {file_path} must be a JSON object")

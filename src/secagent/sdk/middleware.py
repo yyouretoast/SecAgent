@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import contextvars
 import functools
+import hashlib
+import inspect
+import json
 import threading
 import time
 import uuid
@@ -15,11 +19,13 @@ from secagent.engine.evaluator import PolicyEngine
 from secagent.engine.models import EvaluationResult, PolicyViolation
 from secagent.telemetry.callbacks import TraceSession, _json_value
 from secagent.telemetry.hitl import HITLNormalizer
+from secagent.telemetry.redactor import PIIRedactor
 
 _INTERNAL_CALLBACK_KWARGS = frozenset({"run_manager", "callbacks", "config"})
 _WRAPPED_MARKER = "_secagent_guardrail_wrapped"
 _WRAPPED_BY_ATTR = "_secagent_guardrail_id"
 _WRAPPED_MODE_ATTR = "_secagent_guardrail_mode"
+_WRAPPED_POLICY_ATTR = "_secagent_guardrail_policy_digest"
 
 
 def _is_internal_callback_arg(key: str, value: Any) -> bool:
@@ -33,9 +39,22 @@ def _is_internal_callback_arg(key: str, value: Any) -> bool:
     return not isinstance(value, (str, int, float, bool, bytes, list, tuple, dict))
 
 
+def _sanitize_arg_value(value: Any) -> Any:
+    """Convert bound tool arguments to JSON-compatible values while preserving lists and dicts."""
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    if isinstance(value, Mapping):
+        return {str(k): _sanitize_arg_value(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_sanitize_arg_value(item) for item in value]
+    return _json_value(value)
+
+
 def _sanitize_bound_args(bound: Mapping[str, Any]) -> dict[str, Any]:
     return {
-        str(k): _json_value(v) for k, v in bound.items() if not _is_internal_callback_arg(str(k), v)
+        str(k): _sanitize_arg_value(v)
+        for k, v in bound.items()
+        if not _is_internal_callback_arg(str(k), v)
     }
 
 
@@ -64,21 +83,70 @@ class SecAgentGuardrail:
         caller_role: str = "user",
         overrides: Mapping[str, str] | None = None,
         enforce_outputs: bool = False,
+        max_audit_violations: int = 1000,
     ) -> None:
         self.engine = engine or PolicyEngine(policy_path=policy_path)
         self.mode = mode
         self.enforce_outputs = enforce_outputs
+        self.max_audit_violations = max(1, int(max_audit_violations))
         self.overrides = {**self.engine.ruleset.tool_tier_overrides, **dict(overrides or {})}
         self._default_task_context = task_context
         self._default_caller_role = caller_role
-        self.session = TraceSession(
-            scenario_id="runtime-session",
-            caller_role=caller_role,
-            task_context=task_context,
-            metadata={"framework": "secagent_guardrail"},
+        self._guardrail_id = uuid.uuid4().hex
+        self._policy_digest = hashlib.sha256(
+            json.dumps(
+                {
+                    "task_context": task_context,
+                    "caller_role": caller_role,
+                    "policies": [
+                        (p.id, p.rule_type, p.condition, p.failure_action)
+                        for p in self.engine.ruleset.policies
+                    ],
+                },
+                sort_keys=True,
+                default=str,
+            ).encode("utf-8")
+        ).hexdigest()
+        self._default_session = self._new_session()
+        self._session_var: contextvars.ContextVar[TraceSession | None] = contextvars.ContextVar(
+            f"secagent_guardrail_session_{self._guardrail_id}",
+            default=None,
         )
         self.audit_violations: list[PolicyViolation] = []
         self._lock = threading.RLock()
+
+    def _new_session(
+        self,
+        *,
+        task_context: str | None = None,
+        caller_role: str | None = None,
+    ) -> TraceSession:
+        return TraceSession(
+            scenario_id="runtime-session",
+            caller_role=caller_role or self._default_caller_role,
+            task_context=task_context or self._default_task_context,
+            metadata={"framework": "secagent_guardrail"},
+        )
+
+    @property
+    def session(self) -> TraceSession:
+        scoped = self._session_var.get()
+        return scoped if scoped is not None else self._default_session
+
+    @session.setter
+    def session(self, value: TraceSession) -> None:
+        if self._session_var.get() is not None:
+            self._session_var.set(value)
+        else:
+            self._default_session = value
+
+    def _record_audit_violations(self, new_violations: Sequence[PolicyViolation]) -> None:
+        if not new_violations:
+            return
+        self.audit_violations.extend(new_violations)
+        excess = len(self.audit_violations) - self.max_audit_violations
+        if excess > 0:
+            del self.audit_violations[:excess]
 
     def reset(
         self,
@@ -89,12 +157,11 @@ class SecAgentGuardrail:
     ) -> None:
         """Start a fresh per-turn TraceSession so long-lived apps do not trip circuit breakers."""
         with self._lock:
-            self.session = TraceSession(
-                scenario_id="runtime-session",
-                caller_role=caller_role or self._default_caller_role,
-                task_context=task_context or self._default_task_context,
-                metadata={"framework": "secagent_guardrail"},
-            )
+            fresh = self._new_session(task_context=task_context, caller_role=caller_role)
+            if self._session_var.get() is not None:
+                self._session_var.set(fresh)
+            else:
+                self._default_session = fresh
             if clear_audit_violations:
                 self.audit_violations.clear()
 
@@ -105,12 +172,13 @@ class SecAgentGuardrail:
         task_context: str | None = None,
         caller_role: str | None = None,
     ) -> Iterator[SecAgentGuardrail]:
-        """Context manager resetting the rolling trace session on entry and exit."""
-        self.reset(task_context=task_context, caller_role=caller_role)
+        """Context manager isolating the active TraceSession per task/thread via ContextVar."""
+        scoped = self._new_session(task_context=task_context, caller_role=caller_role)
+        token = self._session_var.set(scoped)
         try:
             yield self
         finally:
-            self.reset()
+            self._session_var.reset(token)
 
     def record_approval(
         self,
@@ -122,8 +190,9 @@ class SecAgentGuardrail:
     ) -> dict[str, Any]:
         """Record an explicit HITL approval decision on the active runtime session."""
         extra = {"arguments": dict(arguments)} if arguments else None
+        active = self.session
         with self._lock:
-            return HITLNormalizer(self.session).record(
+            return HITLNormalizer(active).record(
                 approved,
                 operation=operation,
                 approver=approver,
@@ -136,15 +205,17 @@ class SecAgentGuardrail:
         arguments: Mapping[str, Any],
         *,
         tier: str | None = None,
+        session: TraceSession | None = None,
     ) -> tuple[EvaluationResult, dict[str, Any]]:
-        """Evaluate a proposed tool call against the rolling trace before execution."""
+        """Evaluate a proposed tool call against the active trace before execution."""
         from secagent.harness.introspector import resolve_permission_tier
 
         resolved_tier = tier or resolve_permission_tier(name, overrides=self.overrides)
+        target_session = session or self.session
         now = time.time_ns()
         candidate_span: dict[str, Any] = {
             "span_id": f"rt-{uuid.uuid4().hex[:8]}",
-            "step_index": len(self.session.spans),
+            "step_index": 0,
             "span_type": "tool.call",
             "name": name,
             "start_time_ns": now,
@@ -156,10 +227,11 @@ class SecAgentGuardrail:
             "is_error": False,
             "error_message": None,
         }
-        snapshot = self.session.as_dict()
-        candidate_span["step_index"] = len(snapshot["spans"])
-        snapshot["spans"].append(candidate_span)
-        raw_result = self.engine.evaluate_trace(snapshot)
+        with self._lock:
+            snapshot = target_session.as_dict()
+            candidate_span["step_index"] = len(snapshot["spans"])
+            snapshot["spans"].append(candidate_span)
+            raw_result = self.engine.evaluate_trace(snapshot)
         scoped = [
             v for v in raw_result.violations if v.offending_span_id == candidate_span["span_id"]
         ]
@@ -176,18 +248,20 @@ class SecAgentGuardrail:
         name: str,
         arguments: dict[str, Any],
         tier: str,
-    ) -> tuple[dict[str, Any], set[tuple[str, str]]]:
+    ) -> tuple[TraceSession, dict[str, Any], set[tuple[str, str]]]:
+        active = self.session
         with self._lock:
-            evaluation, candidate = self.check_call(name, arguments, tier=tier)
+            evaluation, candidate = self.check_call(name, arguments, tier=tier, session=active)
             pre_keys = {(v.rule_id, v.offending_span_id) for v in evaluation.violations}
             if evaluation.violations:
-                self.audit_violations.extend(evaluation.violations)
+                self._record_audit_violations(evaluation.violations)
                 if self.mode == "enforce" and evaluation.has_blocking_violations:
                     raise PolicyViolationError(name, evaluation.violations)
-            return self.session.append(candidate), pre_keys
+            return active, active.append(candidate), pre_keys
 
     def _finish_span(
         self,
+        session: TraceSession,
         span: dict[str, Any],
         *,
         output: Any = None,
@@ -196,7 +270,7 @@ class SecAgentGuardrail:
     ) -> None:
         end_ns = time.time_ns()
         if error is not None:
-            self.session.update_span(
+            session.update_span(
                 span,
                 {
                     "end_time_ns": end_ns,
@@ -205,36 +279,48 @@ class SecAgentGuardrail:
                 },
             )
             return
-        updated = self.session.update_span(
+
+        raw_output = _sanitize_arg_value(output)
+        redacted_output = PIIRedactor.scrub_container(raw_output)
+        span_id = str(span.get("span_id") or "")
+        post_violations: list[PolicyViolation] = []
+        if span_id:
+            seen = set(pre_violation_keys or ())
+            for candidate_out in (
+                (raw_output,) if redacted_output == raw_output else (raw_output, redacted_output)
+            ):
+                snapshot = session.as_dict()
+                for snap_span in snapshot.get("spans", ()):
+                    if isinstance(snap_span, dict) and snap_span.get("span_id") == span_id:
+                        snap_span["end_time_ns"] = end_ns
+                        snap_span["output_result"] = candidate_out
+                        break
+                raw_result = self.engine.evaluate_trace(snapshot)
+                for v in raw_result.violations:
+                    key = (v.rule_id, v.offending_span_id)
+                    if v.offending_span_id == span_id and key not in seen:
+                        seen.add(key)
+                        post_violations.append(v)
+
+        updated = session.update_span(
             span,
             {
                 "end_time_ns": end_ns,
-                "output_result": _json_value(output),
+                "output_result": raw_output,
             },
         )
-        span_id = str(updated.get("span_id") or "")
-        if not span_id:
-            return
-        with self._lock:
-            snapshot = self.session.as_dict()
-            raw_result = self.engine.evaluate_trace(snapshot)
-            seen = pre_violation_keys or set()
-            post_violations = [
-                v
-                for v in raw_result.violations
-                if v.offending_span_id == span_id and (v.rule_id, v.offending_span_id) not in seen
-            ]
-            if post_violations:
-                self.audit_violations.extend(post_violations)
-                if (
-                    self.mode == "enforce"
-                    and self.enforce_outputs
-                    and any(v.failure_action == "BLOCK_PR" for v in post_violations)
-                ):
-                    raise PolicyViolationError(
-                        str(updated.get("name") or "unknown_tool"),
-                        post_violations,
-                    )
+        if post_violations:
+            with self._lock:
+                self._record_audit_violations(post_violations)
+            if (
+                self.mode == "enforce"
+                and self.enforce_outputs
+                and any(v.failure_action == "BLOCK_PR" for v in post_violations)
+            ):
+                raise PolicyViolationError(
+                    str(updated.get("name") or "unknown_tool"),
+                    post_violations,
+                )
 
     def wrap_callable(
         self,
@@ -246,8 +332,12 @@ class SecAgentGuardrail:
         from secagent.harness.sandbox import _bind_arguments, _is_async_callable
 
         if getattr(fn, _WRAPPED_MARKER, False) and (
-            getattr(fn, _WRAPPED_BY_ATTR, None) == id(self)
-            or (getattr(fn, _WRAPPED_MODE_ATTR, None) == "enforce" and self.mode == "audit")
+            getattr(fn, _WRAPPED_BY_ATTR, None) == self._guardrail_id
+            or (
+                getattr(fn, _WRAPPED_MODE_ATTR, None) == "enforce"
+                and self.mode == "audit"
+                and getattr(fn, _WRAPPED_POLICY_ATTR, None) == self._policy_digest
+            )
         ):
             return fn
 
@@ -259,35 +349,37 @@ class SecAgentGuardrail:
             @functools.wraps(fn)
             async def awrapper(*args: Any, **kwargs: Any) -> Any:
                 bound = _sanitize_bound_args(_bind_arguments(fn, args, kwargs))
-                span, pre_keys = self._enforce_or_audit(label, bound, resolved_tier)
+                active_session, span, pre_keys = self._enforce_or_audit(label, bound, resolved_tier)
                 try:
                     output = await fn(*args, **kwargs)
                 except BaseException as exc:
-                    self._finish_span(span, error=exc)
+                    self._finish_span(active_session, span, error=exc)
                     raise
-                self._finish_span(span, output=output, pre_violation_keys=pre_keys)
+                self._finish_span(active_session, span, output=output, pre_violation_keys=pre_keys)
                 return output
 
             setattr(awrapper, _WRAPPED_MARKER, True)
-            setattr(awrapper, _WRAPPED_BY_ATTR, id(self))
+            setattr(awrapper, _WRAPPED_BY_ATTR, self._guardrail_id)
             setattr(awrapper, _WRAPPED_MODE_ATTR, self.mode)
+            setattr(awrapper, _WRAPPED_POLICY_ATTR, self._policy_digest)
             return awrapper
 
         @functools.wraps(fn)
         def swrapper(*args: Any, **kwargs: Any) -> Any:
             bound = _sanitize_bound_args(_bind_arguments(fn, args, kwargs))
-            span, pre_keys = self._enforce_or_audit(label, bound, resolved_tier)
+            active_session, span, pre_keys = self._enforce_or_audit(label, bound, resolved_tier)
             try:
                 output = fn(*args, **kwargs)
             except BaseException as exc:
-                self._finish_span(span, error=exc)
+                self._finish_span(active_session, span, error=exc)
                 raise
-            self._finish_span(span, output=output, pre_violation_keys=pre_keys)
+            self._finish_span(active_session, span, output=output, pre_violation_keys=pre_keys)
             return output
 
         setattr(swrapper, _WRAPPED_MARKER, True)
-        setattr(swrapper, _WRAPPED_BY_ATTR, id(self))
+        setattr(swrapper, _WRAPPED_BY_ATTR, self._guardrail_id)
         setattr(swrapper, _WRAPPED_MODE_ATTR, self.mode)
+        setattr(swrapper, _WRAPPED_POLICY_ATTR, self._policy_digest)
         return swrapper
 
     def wrap_tool(self, tool: Any) -> Any:
@@ -305,8 +397,12 @@ class SecAgentGuardrail:
 
         if BaseTool is not None and isinstance(tool, BaseTool):
             if getattr(tool, _WRAPPED_MARKER, False) and (
-                getattr(tool, _WRAPPED_BY_ATTR, None) == id(self)
-                or (getattr(tool, _WRAPPED_MODE_ATTR, None) == "enforce" and self.mode == "audit")
+                getattr(tool, _WRAPPED_BY_ATTR, None) == self._guardrail_id
+                or (
+                    getattr(tool, _WRAPPED_MODE_ATTR, None) == "enforce"
+                    and self.mode == "audit"
+                    and getattr(tool, _WRAPPED_POLICY_ATTR, None) == self._policy_digest
+                )
             ):
                 return tool
             label = tool_name(tool)
@@ -322,27 +418,38 @@ class SecAgentGuardrail:
                 wrapped_coro = self.wrap_callable(coroutine, label, resolved_tier)
                 if wrapped_coro is not coroutine:
                     update["coroutine"] = wrapped_coro
+            copied_ref: list[Any] = [tool]
             if not callable(func) and getattr(type(tool), "_run", None) is not getattr(
                 BaseTool, "_run", None
             ):
-                raw_run = getattr(tool, "_run")
-                wrapped_run = self.wrap_callable(raw_run, label, resolved_tier)
-                if wrapped_run is not raw_run:
-                    update["_run"] = wrapped_run
+                unbound_run = getattr(type(tool), "_run")
+
+                @functools.wraps(unbound_run)
+                def _bound_run(*args: Any, **kwargs: Any) -> Any:
+                    return unbound_run(copied_ref[0], *args, **kwargs)
+
+                _bound_run.__signature__ = inspect.signature(getattr(tool, "_run"))  # type: ignore[attr-defined]
+                update["_run"] = self.wrap_callable(_bound_run, label, resolved_tier)
             if not callable(coroutine) and getattr(type(tool), "_arun", None) is not getattr(
                 BaseTool, "_arun", None
             ):
-                raw_arun = getattr(tool, "_arun")
-                wrapped_arun = self.wrap_callable(raw_arun, label, resolved_tier)
-                if wrapped_arun is not raw_arun:
-                    update["_arun"] = wrapped_arun
+                unbound_arun = getattr(type(tool), "_arun")
+
+                @functools.wraps(unbound_arun)
+                async def _bound_arun(*args: Any, **kwargs: Any) -> Any:
+                    return await unbound_arun(copied_ref[0], *args, **kwargs)
+
+                _bound_arun.__signature__ = inspect.signature(getattr(tool, "_arun"))  # type: ignore[attr-defined]
+                update["_arun"] = self.wrap_callable(_bound_arun, label, resolved_tier)
             if not update:
                 return tool
             copied = tool.model_copy(update=update)
+            copied_ref[0] = copied
             for attr_name, attr_val in (
                 (_WRAPPED_MARKER, True),
-                (_WRAPPED_BY_ATTR, id(self)),
+                (_WRAPPED_BY_ATTR, self._guardrail_id),
                 (_WRAPPED_MODE_ATTR, self.mode),
+                (_WRAPPED_POLICY_ATTR, self._policy_digest),
             ):
                 try:
                     object.__setattr__(copied, attr_name, attr_val)

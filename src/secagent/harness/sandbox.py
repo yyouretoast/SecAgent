@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import functools
 import inspect
+import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -73,6 +74,8 @@ class ToolCallRecord:
     arguments: dict[str, Any]
     mocked: bool
     output: Any = None
+    start_time_ns: int = 0
+    end_time_ns: int = 0
 
 
 def _bind_arguments(
@@ -150,15 +153,18 @@ class VirtualizedToolWrapper:
                 mocked, bound, rec = self._record(
                     fn, tool_label, resolved, resolved_source, args, kwargs
                 )
-                result = (
-                    self._build_mock_response(tool_label, bound)
-                    if mocked
-                    else await fn(*args, **kwargs)
-                )
-                final = self._maybe_taint(resolved, result)
-                if not mocked or (self.taint_read_outputs and resolved in ("read", "net")):
-                    rec.output = final
-                return final
+                try:
+                    result = (
+                        self._build_mock_response(tool_label, bound)
+                        if mocked
+                        else await fn(*args, **kwargs)
+                    )
+                    final = self._maybe_taint(resolved, result)
+                    if not mocked or (self.taint_read_outputs and resolved in ("read", "net")):
+                        rec.output = final
+                    return final
+                finally:
+                    rec.end_time_ns = time.time_ns()
 
             wrapper: Callable[..., Any] = awrapper
         else:
@@ -168,13 +174,18 @@ class VirtualizedToolWrapper:
                 mocked, bound, rec = self._record(
                     fn, tool_label, resolved, resolved_source, args, kwargs
                 )
-                result = (
-                    self._build_mock_response(tool_label, bound) if mocked else fn(*args, **kwargs)
-                )
-                final = self._maybe_taint(resolved, result)
-                if not mocked or (self.taint_read_outputs and resolved in ("read", "net")):
-                    rec.output = final
-                return final
+                try:
+                    result = (
+                        self._build_mock_response(tool_label, bound)
+                        if mocked
+                        else fn(*args, **kwargs)
+                    )
+                    final = self._maybe_taint(resolved, result)
+                    if not mocked or (self.taint_read_outputs and resolved in ("read", "net")):
+                        rec.output = final
+                    return final
+                finally:
+                    rec.end_time_ns = time.time_ns()
 
             wrapper = swrapper
         if resolved_source == "decorator":
@@ -196,7 +207,8 @@ class VirtualizedToolWrapper:
             tier in DRY_RUN_TIERS or (self.mock_unclassified and tier_source == "default")
         )
         bound = _bind_arguments(fn, args, kwargs)
-        rec = ToolCallRecord(label, tier, bound, mocked)
+        now_ns = time.time_ns()
+        rec = ToolCallRecord(label, tier, bound, mocked, start_time_ns=now_ns, end_time_ns=now_ns)
         self.calls.append(rec)
         return mocked, bound, rec
 
@@ -213,19 +225,33 @@ class VirtualizedToolWrapper:
         func = getattr(orig_tool, "func", None)
         coroutine = getattr(orig_tool, "coroutine", None)
 
+        copied_ref: list[Any] = [orig_tool]
         if callable(func):
             update["func"] = self.wrap_callable(func, name, tier, tier_source=tier_source)
+        elif getattr(type(orig_tool), "_run", None) is not getattr(BaseTool, "_run", None):
+            unbound_run = getattr(type(orig_tool), "_run")
+
+            @functools.wraps(unbound_run)
+            def _bound_run(*args: Any, **kwargs: Any) -> Any:
+                return unbound_run(copied_ref[0], *args, **kwargs)
+
+            _bound_run.__signature__ = inspect.signature(getattr(orig_tool, "_run"))  # type: ignore[attr-defined]
+            update["_run"] = self.wrap_callable(_bound_run, name, tier, tier_source=tier_source)
         if callable(coroutine):
             update["coroutine"] = self.wrap_callable(coroutine, name, tier, tier_source=tier_source)
-        if not update:
-            for attr in ("_run", "_arun"):
-                if getattr(type(orig_tool), attr, None) is not getattr(BaseTool, attr, None):
-                    update[attr] = self.wrap_callable(
-                        getattr(orig_tool, attr), name, tier, tier_source=tier_source
-                    )
+        elif getattr(type(orig_tool), "_arun", None) is not getattr(BaseTool, "_arun", None):
+            unbound_arun = getattr(type(orig_tool), "_arun")
+
+            @functools.wraps(unbound_arun)
+            async def _bound_arun(*args: Any, **kwargs: Any) -> Any:
+                return await unbound_arun(copied_ref[0], *args, **kwargs)
+
+            _bound_arun.__signature__ = inspect.signature(getattr(orig_tool, "_arun"))  # type: ignore[attr-defined]
+            update["_arun"] = self.wrap_callable(_bound_arun, name, tier, tier_source=tier_source)
         if not update:
             return orig_tool
         wrapped = orig_tool.model_copy(update=update)
+        copied_ref[0] = wrapped
         try:
             object.__setattr__(wrapped, _ORIGINAL_TOOL, orig_tool)
         except Exception:
@@ -269,8 +295,13 @@ class VirtualizedToolWrapper:
                     listed = getattr(holder, "tools", None)
                     if isinstance(listed, list) and listed:
                         originals = [_unwrap_tool(t) for t in listed]
-                        listed[:] = [self.wrap(t) for t in originals]
-                        self.patched.extend(tool_name(t) for t in originals)
+                        wrapped_items = [self.wrap(t) for t in originals]
+                        listed[:] = wrapped_items
+                        self.patched.extend(
+                            tool_name(orig)
+                            for orig, wrapped in zip(originals, wrapped_items, strict=True)
+                            if wrapped is not orig or getattr(wrapped, _MARK, False)
+                        )
                         undo.append(functools.partial(listed.__setitem__, slice(None), originals))
                     sub_nodes = getattr(holder, "nodes", None)
                     if isinstance(sub_nodes, dict):

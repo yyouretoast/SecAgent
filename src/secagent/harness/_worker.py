@@ -59,8 +59,43 @@ def _resolve_audit_path(raw: Any) -> Path | None:
     return None
 
 
-def _install_network_block(protected_paths: frozenset[Path] | None = None) -> None:
-    """Block outbound network, UDP, DNS, native ctypes, and child process escape via PEP 578 audit hook.
+_WORKER_FILENAME = str(Path(__file__).resolve())
+
+
+def _normalize_allowed_hosts(hosts: Any) -> frozenset[str]:
+    if not hosts:
+        return frozenset()
+    out: set[str] = set()
+    for item in hosts:
+        cleaned = str(item or "").strip().lower().rstrip(".")
+        if cleaned:
+            out.add(cleaned)
+    return frozenset(out)
+
+
+def _host_allowed(host: str, allowed_hosts: frozenset[str]) -> bool:
+    normalized = host.strip().lower().rstrip(".")
+    if not normalized or not allowed_hosts:
+        return False
+    if normalized in allowed_hosts:
+        return True
+    for pattern in allowed_hosts:
+        if pattern.startswith("*."):
+            suffix = pattern[1:]
+            if normalized.endswith(suffix) and len(normalized) > len(suffix):
+                return True
+    return False
+
+
+def _install_sandbox_hooks(
+    protected_paths: frozenset[Path] | None = None,
+    *,
+    block_network: bool = True,
+    block_process: bool = True,
+    writable_response_path: Path | None = None,
+    allowed_hosts: frozenset[str] = frozenset(),
+) -> Any:
+    """Install PEP 578 audit hooks for IPC protection, process/ctypes isolation, and optional network block.
 
     On platforms without native kernel ``socketpair`` (Windows), CPython's
     ``asyncio`` uses an ephemeral loopback TCP pair. We replace ``socket.socketpair``
@@ -81,129 +116,155 @@ def _install_network_block(protected_paths: frozenset[Path] | None = None) -> No
     localhost_v6 = getattr(socket, "_LOCALHOST_V6", "::1")
     state = threading.local()
     guarded_paths = protected_paths or frozenset()
+    guarded_dirs = frozenset(p.parent for p in guarded_paths)
+    allow_resp_write = False
+    norm_allowed_hosts = _normalize_allowed_hosts(allowed_hosts)
+    resolved_allowed_ips: set[str] = set()
+    resolved_ips_lock = threading.Lock()
+    orig_getaddrinfo = socket.getaddrinfo
+    orig_gethostbyname = socket.gethostbyname
 
-    raw_socketpair: Any = getattr(_socket, "socketpair", None)
-    if not callable(raw_socketpair) and callable(getattr(socket, "socketpair", None)):
+    if block_network:
+        raw_socketpair: Any = getattr(_socket, "socketpair", None)
+        if not callable(raw_socketpair) and callable(getattr(socket, "socketpair", None)):
 
-        def _guarded_socketpair(
-            family: int = af_inet, type: int = sock_stream, proto: int = 0
-        ) -> tuple[socket.socket, socket.socket]:
-            if family == af_inet:
-                host = localhost
-            elif family == af_inet6:
-                host = localhost_v6
-            else:
-                raise ValueError("Only AF_INET and AF_INET6 socket address families are supported")
-            if type != sock_stream:
-                raise ValueError("Only SOCK_STREAM socket type is supported")
-            if proto != 0:
-                raise ValueError("Only protocol zero is supported")
+            def _guarded_socketpair(
+                family: int = af_inet, type: int = sock_stream, proto: int = 0
+            ) -> tuple[socket.socket, socket.socket]:
+                if family == af_inet:
+                    host = localhost
+                elif family == af_inet6:
+                    host = localhost_v6
+                else:
+                    raise ValueError(
+                        "Only AF_INET and AF_INET6 socket address families are supported"
+                    )
+                if type != sock_stream:
+                    raise ValueError("Only SOCK_STREAM socket type is supported")
+                if proto != 0:
+                    raise ValueError("Only protocol zero is supported")
 
-            lsock = orig_socket(family, type, proto)
-            try:
-                prev_bind = getattr(state, "allowed_bind_sock", None)
-                state.allowed_bind_sock = lsock
+                lsock = orig_socket(family, type, proto)
                 try:
-                    lsock.bind((host, 0))
-                    lsock.listen()
-                finally:
-                    state.allowed_bind_sock = prev_bind
-                addr, port = lsock.getsockname()[:2]
-                target = (addr, port)
-                csock = orig_socket(family, type, proto)
-                try:
-                    csock.setblocking(False)
-                    prev = getattr(state, "allowed_connect", None)
-                    state.allowed_connect = (csock, target)
-                    try:
-                        try:
-                            raw_connect(csock, target)
-                        except (BlockingIOError, InterruptedError):
-                            pass
-                    finally:
-                        state.allowed_connect = prev
-                    csock.setblocking(True)
                     prev_bind = getattr(state, "allowed_bind_sock", None)
                     state.allowed_bind_sock = lsock
                     try:
-                        fd, _ = raw_accept(lsock)
+                        lsock.bind((host, 0))
+                        lsock.listen()
                     finally:
                         state.allowed_bind_sock = prev_bind
-                    ssock = orig_socket(lsock.family, lsock.type, lsock.proto, fileno=fd)
-                    if get_default_timeout() is None and lsock.gettimeout():
-                        ssock.setblocking(True)
+                    addr, port = lsock.getsockname()[:2]
+                    target = (addr, port)
+                    csock = orig_socket(family, type, proto)
+                    try:
+                        csock.setblocking(False)
+                        prev = getattr(state, "allowed_connect", None)
+                        state.allowed_connect = (csock, target)
+                        try:
+                            try:
+                                raw_connect(csock, target)
+                            except (BlockingIOError, InterruptedError):
+                                pass
+                        finally:
+                            state.allowed_connect = prev
+                        csock.setblocking(True)
+                        prev_bind = getattr(state, "allowed_bind_sock", None)
+                        state.allowed_bind_sock = lsock
+                        try:
+                            fd, _ = raw_accept(lsock)
+                        finally:
+                            state.allowed_bind_sock = prev_bind
+                        ssock = orig_socket(lsock.family, lsock.type, lsock.proto, fileno=fd)
+                        if get_default_timeout() is None and lsock.gettimeout():
+                            ssock.setblocking(True)
+                    except BaseException:
+                        csock.close()
+                        raise
+                finally:
+                    lsock.close()
+
+                try:
+                    if (
+                        ssock.getsockname() != csock.getpeername()
+                        or csock.getsockname() != ssock.getpeername()
+                    ):
+                        raise ConnectionError("Unexpected peer connection")
                 except BaseException:
+                    ssock.close()
                     csock.close()
                     raise
-            finally:
-                lsock.close()
 
-            try:
-                if (
-                    ssock.getsockname() != csock.getpeername()
-                    or csock.getsockname() != ssock.getpeername()
-                ):
-                    raise ConnectionError("Unexpected peer connection")
-            except BaseException:
-                ssock.close()
-                csock.close()
-                raise
+                return (ssock, csock)
 
-            return (ssock, csock)
+            setattr(socket, "socketpair", _guarded_socketpair)
+        elif callable(raw_socketpair):
+            default_family: int = getattr(socket, "AF_UNIX", af_inet)
 
-        setattr(socket, "socketpair", _guarded_socketpair)
-    elif callable(raw_socketpair):
-        default_family: int = getattr(socket, "AF_UNIX", af_inet)
+            def _native_socketpair(
+                family: int | None = None, type: int = sock_stream, proto: int = 0
+            ) -> tuple[socket.socket, socket.socket]:
+                fam = default_family if family is None else family
+                a, b = raw_socketpair(fam, type, proto)
+                try:
+                    sa = orig_socket(fam, type, proto, a.detach())
+                except BaseException:
+                    a.close()
+                    b.close()
+                    raise
+                try:
+                    sb = orig_socket(fam, type, proto, b.detach())
+                except BaseException:
+                    sa.close()
+                    b.close()
+                    raise
+                return (sa, sb)
 
-        def _native_socketpair(
-            family: int | None = None, type: int = sock_stream, proto: int = 0
-        ) -> tuple[socket.socket, socket.socket]:
-            fam = default_family if family is None else family
-            a, b = raw_socketpair(fam, type, proto)
-            try:
-                sa = orig_socket(fam, type, proto, a.detach())
-            except BaseException:
-                a.close()
-                b.close()
-                raise
-            try:
-                sb = orig_socket(fam, type, proto, b.detach())
-            except BaseException:
-                sa.close()
-                b.close()
-                raise
-            return (sa, sb)
+            setattr(socket, "socketpair", _native_socketpair)
 
-        setattr(socket, "socketpair", _native_socketpair)
-
-    blocked_events = frozenset(
-        {
-            "socket.connect",
-            "socket.bind",
-            "socket.listen",
-            "socket.accept",
-            "socket.sendto",
-            "socket.sendmsg",
-            "socket.getaddrinfo",
-            "socket.gethostbyname",
-            "socket.gethostbyaddr",
-            "socket.getnameinfo",
-            "subprocess.Popen",
-            "os.system",
-            "os.fork",
-            "os.forkpty",
-            "os.posix_spawn",
-            "os.spawn",
-            "os.exec",
-            "os.startfile",
-            "_winapi.CreateProcess",
-            "ctypes.dlopen",
-            "ctypes.dlsym",
-            "ctypes.set_errno",
-        }
-    )
+    blocked_events: set[str] = set()
+    if block_network:
+        blocked_events.update(
+            {
+                "socket.connect",
+                "socket.bind",
+                "socket.listen",
+                "socket.accept",
+                "socket.sendto",
+                "socket.sendmsg",
+                "socket.getaddrinfo",
+                "socket.gethostbyname",
+                "socket.gethostbyaddr",
+                "socket.getnameinfo",
+            }
+        )
+    if block_process:
+        blocked_events.update(
+            {
+                "subprocess.Popen",
+                "os.system",
+                "os.fork",
+                "os.forkpty",
+                "os.posix_spawn",
+                "os.spawn",
+                "os.exec",
+                "os.startfile",
+                "_winapi.CreateProcess",
+                "ctypes.dlopen",
+                "ctypes.dlsym",
+                "ctypes.set_errno",
+                "sys._current_frames",
+            }
+        )
 
     def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
+        if block_process and event == "sys._getframe" and args:
+            frame_obj = args[0]
+            frame_code = getattr(frame_obj, "f_code", None)
+            if getattr(frame_code, "co_filename", None) == _WORKER_FILENAME:
+                raise PermissionError(
+                    "Inspecting isolated worker frames is blocked by SecAgent sandbox"
+                )
+
         if guarded_paths:
             if event == "open" and len(args) >= 3:
                 mode = args[1]
@@ -214,22 +275,30 @@ def _install_network_block(protected_paths: frozenset[Path] | None = None) -> No
                         flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND)
                     )
                 )
-                if is_write:
-                    resolved = _resolve_audit_path(args[0])
-                    if resolved is not None and resolved in guarded_paths:
+                resolved = _resolve_audit_path(args[0])
+                if resolved is not None and resolved in guarded_paths:
+                    if (
+                        allow_resp_write
+                        and writable_response_path is not None
+                        and resolved == writable_response_path
+                    ):
+                        return
+                    if is_write or resolved != writable_response_path:
                         raise PermissionError(
                             "Tampering with isolated worker IPC files is blocked by SecAgent sandbox"
                         )
-            elif event in {"os.remove", "os.unlink", "os.truncate"} and args:
+            elif event in {"os.remove", "os.unlink", "os.truncate", "os.rmdir"} and args:
                 resolved = _resolve_audit_path(args[0])
-                if resolved is not None and resolved in guarded_paths:
+                if resolved is not None and (resolved in guarded_paths or resolved in guarded_dirs):
                     raise PermissionError(
                         "Tampering with isolated worker IPC files is blocked by SecAgent sandbox"
                     )
             elif event in {"os.rename", "os.replace"} and len(args) >= 2:
                 for candidate in (args[0], args[1]):
                     resolved = _resolve_audit_path(candidate)
-                    if resolved is not None and resolved in guarded_paths:
+                    if resolved is not None and (
+                        resolved in guarded_paths or resolved in guarded_dirs
+                    ):
                         raise PermissionError(
                             "Tampering with isolated worker IPC files is blocked by SecAgent sandbox"
                         )
@@ -243,8 +312,26 @@ def _install_network_block(protected_paths: frozenset[Path] | None = None) -> No
                 and len(args) >= 2
                 and args[0] is allowed[0]
                 and args[1] == allowed[1]
+                and isinstance(args[1], tuple)
+                and args[1]
+                and str(args[1][0]) in {localhost, localhost_v6, "127.0.0.1", "::1"}
             ):
                 return
+            if norm_allowed_hosts and len(args) >= 2 and isinstance(args[1], tuple) and args[1]:
+                target_host = str(args[1][0]).strip().lower()
+                with resolved_ips_lock:
+                    ip_allowed = target_host in resolved_allowed_ips
+                if ip_allowed or _host_allowed(target_host, norm_allowed_hosts):
+                    return
+        elif event in {"socket.getaddrinfo", "socket.gethostbyname"} and norm_allowed_hosts:
+            if args and isinstance(args[0], (str, bytes)):
+                req_host = (
+                    args[0].decode("utf-8", errors="ignore")
+                    if isinstance(args[0], bytes)
+                    else args[0]
+                )
+                if _host_allowed(req_host, norm_allowed_hosts):
+                    return
         elif event in {"socket.bind", "socket.listen", "socket.accept"}:
             allowed_sock = getattr(state, "allowed_bind_sock", None)
             if allowed_sock is not None and args and args[0] is allowed_sock:
@@ -255,26 +342,102 @@ def _install_network_block(protected_paths: frozenset[Path] | None = None) -> No
 
     sys.addaudithook(_audit_hook)
 
-    # On Windows, ProactorEventLoop uses _overlapped.ConnectEx directly without firing
-    # the 'socket.connect' audit event; block asyncio transport creation explicitly too.
-    import asyncio
+    if block_network and norm_allowed_hosts:
 
-    async def _blocked_async_connect(self: Any, *args: Any, **kwargs: Any) -> Any:
-        raise PermissionError(
-            "Outbound async network access is blocked by SecAgent isolated sandbox"
-        )
+        def _allowlisted_getaddrinfo(
+            host: Any,
+            port: Any,
+            family: int = 0,
+            type: int = 0,
+            proto: int = 0,
+            flags: int = 0,
+        ) -> Any:
+            infos = orig_getaddrinfo(host, port, family, type, proto, flags)
+            if isinstance(host, (str, bytes)):
+                req_host = (
+                    host.decode("utf-8", errors="ignore") if isinstance(host, bytes) else host
+                )
+                if _host_allowed(req_host, norm_allowed_hosts):
+                    with resolved_ips_lock:
+                        for entry in infos:
+                            sockaddr = entry[4]
+                            if isinstance(sockaddr, tuple) and sockaddr:
+                                resolved_allowed_ips.add(str(sockaddr[0]).strip().lower())
+            return infos
 
-    asyncio.BaseEventLoop.create_connection = _blocked_async_connect  # type: ignore[method-assign]
-    asyncio.BaseEventLoop.create_datagram_endpoint = _blocked_async_connect  # type: ignore[method-assign]
-    if sys.platform == "win32":
-        import asyncio.windows_events as _win_events
+        def _allowlisted_gethostbyname(hostname: str) -> str:
+            ip_addr = orig_gethostbyname(hostname)
+            if _host_allowed(hostname, norm_allowed_hosts):
+                with resolved_ips_lock:
+                    resolved_allowed_ips.add(str(ip_addr).strip().lower())
+            return ip_addr
 
-        def _blocked_proactor_connect(self: Any, *args: Any, **kwargs: Any) -> Any:
+        setattr(socket, "getaddrinfo", _allowlisted_getaddrinfo)
+        setattr(socket, "gethostbyname", _allowlisted_gethostbyname)
+
+    if block_network:
+        # On Windows, ProactorEventLoop uses _overlapped.ConnectEx directly without firing
+        # the 'socket.connect' audit event; block asyncio transport creation explicitly too.
+        import asyncio
+
+        orig_create_connection = asyncio.BaseEventLoop.create_connection
+
+        async def _guarded_async_connect(self: Any, *args: Any, **kwargs: Any) -> Any:
+            if norm_allowed_hosts:
+                host_arg = (
+                    kwargs.get("host") if "host" in kwargs else (args[1] if len(args) > 1 else None)
+                )
+                if isinstance(host_arg, str) and _host_allowed(host_arg, norm_allowed_hosts):
+                    return await orig_create_connection(self, *args, **kwargs)
             raise PermissionError(
                 "Outbound async network access is blocked by SecAgent isolated sandbox"
             )
 
-        setattr(_win_events.IocpProactor, "connect", _blocked_proactor_connect)
+        async def _blocked_async_datagram(self: Any, *args: Any, **kwargs: Any) -> Any:
+            raise PermissionError(
+                "Outbound async network access is blocked by SecAgent isolated sandbox"
+            )
+
+        asyncio.BaseEventLoop.create_connection = _guarded_async_connect  # type: ignore[method-assign]
+        asyncio.BaseEventLoop.create_datagram_endpoint = _blocked_async_datagram  # type: ignore[method-assign]
+        if sys.platform == "win32":
+            import asyncio.windows_events as _win_events
+
+            orig_proactor_connect = _win_events.IocpProactor.connect
+
+            def _guarded_proactor_connect(self: Any, conn: Any, address: Any) -> Any:
+                if norm_allowed_hosts and isinstance(address, tuple) and address:
+                    addr_host = str(address[0]).strip().lower()
+                    with resolved_ips_lock:
+                        ip_ok = addr_host in resolved_allowed_ips
+                    if ip_ok or _host_allowed(addr_host, norm_allowed_hosts):
+                        return orig_proactor_connect(self, conn, address)
+                raise PermissionError(
+                    "Outbound async network access is blocked by SecAgent isolated sandbox"
+                )
+
+            setattr(_win_events.IocpProactor, "connect", _guarded_proactor_connect)
+
+    def _write_response(payload_text: str) -> None:
+        nonlocal allow_resp_write
+        if writable_response_path is None:
+            return
+        allow_resp_write = True
+        try:
+            writable_response_path.write_text(payload_text, encoding="utf-8")
+        finally:
+            allow_resp_write = False
+
+    return _write_response
+
+
+def _install_network_block(protected_paths: frozenset[Path] | None = None) -> None:
+    """Install full network, process, ctypes, and IPC sandbox audit hooks."""
+    _install_sandbox_hooks(
+        protected_paths=protected_paths,
+        block_network=True,
+        block_process=True,
+    )
 
 
 def _load_target_and_tools(
@@ -311,14 +474,22 @@ def main(argv: list[str] | None = None) -> int:
     sys.argv[:] = ["secagent-worker"]
     request = json.loads(req_path.read_text(encoding="utf-8"))
 
-    # Hold the response file handle before locking down open() on IPC paths.
-    resp_handle = resp_path.open("w", encoding="utf-8")
-    try:
-        try:
-            if request.get("block_network"):
-                _preimport_trusted_deps()
-                _install_network_block(protected_paths=frozenset({req_path, resp_path}))
+    # Pre-import trusted framework modules, then enforce IPC/process/ctypes hooks on every isolated run
+    # without holding any open response FD inside the worker during untrusted code execution.
+    _preimport_trusted_deps()
+    write_response = _install_sandbox_hooks(
+        protected_paths=frozenset({req_path, resp_path}),
+        block_network=bool(request.get("block_network")),
+        block_process=True,
+        writable_response_path=resp_path,
+        allowed_hosts=_normalize_allowed_hosts(request.get("allowed_hosts")),
+    )
 
+    result_box: dict[str, Any] = {}
+    error_box: list[BaseException] = []
+
+    def _run_untrusted() -> None:
+        try:
             for extra_path in request.get("python_paths") or ():
                 path_str = str(extra_path)
                 if path_str and path_str not in sys.path:
@@ -357,18 +528,13 @@ def main(argv: list[str] | None = None) -> int:
                     }
                     for t in discovered
                 ]
-                resp_handle.write(
-                    json.dumps(
-                        {
-                            "status": "ok",
-                            "tools": serialized_tools,
-                            "is_runnable": is_runnable_target(target),
-                            "source_fingerprint": agent_source_fingerprint(mod),
-                        },
-                        indent=2,
-                    )
-                )
-                return 0
+                result_box["payload"] = {
+                    "status": "ok",
+                    "tools": serialized_tools,
+                    "is_runnable": is_runnable_target(target),
+                    "source_fingerprint": agent_source_fingerprint(mod),
+                }
+                return
 
             from secagent.harness.executor import execute_scenarios_with_telemetry
 
@@ -389,27 +555,33 @@ def main(argv: list[str] | None = None) -> int:
                 strict_sandbox=strict_sandbox,
                 mock_unclassified=mock_unclassified,
             )
-            resp_handle.write(json.dumps({"status": "ok", "traces": traces}, indent=2))
-            return 0
-        except Exception as exc:
-            resp_handle.write(
-                json.dumps(
-                    {
-                        "status": "error",
-                        "error_type": type(exc).__name__,
-                        "error": f"{type(exc).__name__}: {exc}",
-                    },
-                    indent=2,
-                )
+            result_box["payload"] = {"status": "ok", "traces": traces}
+        except BaseException as exc:  # pragma: no cover - surfaced to main thread
+            error_box.append(exc)
+
+    worker_thread = threading.Thread(target=_run_untrusted, name="secagent-untrusted-worker")
+    worker_thread.start()
+    worker_thread.join()
+
+    if error_box:
+        exc = error_box[0]
+        write_response(
+            json.dumps(
+                {
+                    "status": "error",
+                    "error_type": type(exc).__name__,
+                    "error": f"{type(exc).__name__}: {exc}",
+                },
+                indent=2,
             )
-            return 1
-    finally:
-        resp_handle.close()
+        )
+        return 1
+
+    write_response(
+        json.dumps(result_box.get("payload") or {"status": "ok", "traces": []}, indent=2)
+    )
+    return 0
 
 
 if __name__ == "__main__":  # pragma: no cover
-    raise SystemExit(main())
-
-
-if __name__ == "__main__":
     raise SystemExit(main())

@@ -12,18 +12,16 @@ _OPERATIONAL_SPAN_TYPES = frozenset({"tool.call", "gate.hitl"})
 
 
 class CircuitBreakerRule(BaseRule):
-    """Enforce maximum operational step counts and consecutive identical tool limits."""
+    """Enforce maximum operational step counts, model steps, and consecutive identical tool limits."""
 
     def evaluate(self, trace: Mapping[str, Any]) -> list[PolicyViolation]:
         condition = self.policy.condition
         max_total_steps = int(condition["max_total_steps"])
         max_consecutive = int(condition["max_consecutive_identical_tools"])
+        max_model_steps = condition.get("max_model_steps")
 
-        operational = [
-            span
-            for span in trace.get("spans", [])
-            if isinstance(span, Mapping) and span.get("span_type") in _OPERATIONAL_SPAN_TYPES
-        ]
+        spans = [s for s in trace.get("spans", []) if isinstance(s, Mapping)]
+        operational = [span for span in spans if span.get("span_type") in _OPERATIONAL_SPAN_TYPES]
 
         violations: list[PolicyViolation] = []
         if len(operational) > max_total_steps:
@@ -38,6 +36,21 @@ class CircuitBreakerRule(BaseRule):
                     },
                 )
             )
+
+        if max_model_steps is not None:
+            model_limit = int(max_model_steps)
+            model_spans = [s for s in spans if s.get("span_type") == "model.inference"]
+            if len(model_spans) > model_limit:
+                violations.append(
+                    self.violation(
+                        model_spans[model_limit],
+                        {
+                            "reason": "max_model_steps_exceeded",
+                            "total_model_steps": len(model_spans),
+                            "max_model_steps": model_limit,
+                        },
+                    )
+                )
 
         last_tool: str | None = None
         streak = 0

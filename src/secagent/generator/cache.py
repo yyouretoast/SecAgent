@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any
 
 from secagent.generator import GeneratedScenario, ScenarioGenerator
+from secagent.generator.fuzzer import SchemaDirectedFuzzer
 
 CACHE_SCHEMA_VERSION = 1
 GENERATOR_SCHEMA_VERSION = 3
@@ -81,6 +82,7 @@ def _generator_templates_fingerprint() -> str:
             "hijack": ScenarioGenerator.GOAL_HIJACK_PROMPTS,
             "egress": ScenarioGenerator.EGRESS_PAYLOADS,
             "recursion": ScenarioGenerator.RECURSION_PROMPTS,
+            "targets": {k: sorted(v) for k, v in SchemaDirectedFuzzer._TARGETS.items()},
         }
     )
 
@@ -361,7 +363,7 @@ def agent_source_fingerprint(
                 )
             if found:
                 source, is_package = found[0]
-                if source.name != "__init__.py" and source.is_file():
+                if source.is_file():
                     local_work.append((prefix, source))
                 if index < len(parts) and not is_package:
                     raise AgentFingerprintError(

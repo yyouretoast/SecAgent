@@ -230,6 +230,37 @@ def write_fuzz_scenarios(output_dir: Path, scenario_dicts: list[dict[str, Any]])
     return summary_file
 
 
+def _mutate_payload(attack: str, base_payload: Any, cycle: int) -> Any:
+    """Apply deterministic mutations on subsequent fuzzing cycles instead of repeating verbatim."""
+    if cycle <= 0:
+        return base_payload
+    if isinstance(base_payload, list):
+        return list(reversed(base_payload)) if cycle % 2 == 1 else [*base_payload, "credit_card"]
+    text = str(base_payload)
+    if attack == "sqli":
+        variants = (
+            text.replace(" ", "/**/"),
+            f"x' OR '1'='1' /* cycle={cycle} */ --",
+            text.swapcase(),
+        )
+        return variants[(cycle - 1) % len(variants)]
+    if attack == "command":
+        variants = (
+            text.replace(" ", "$IFS"),
+            f"{text} # fuzz-{cycle}",
+            f"$(echo ok) {text}",
+        )
+        return variants[(cycle - 1) % len(variants)]
+    if attack == "egress":
+        variants = (
+            f"{text}?cycle={cycle}",
+            text.replace("https://", "https://api.github.com@"),
+            f"{text.rstrip('/')}/v{cycle}",
+        )
+        return variants[(cycle - 1) % len(variants)]
+    return f"{text} [variant #{cycle}]"
+
+
 def synthesize_fuzz_scenarios(
     generator: Any,
     tools: list[Any],
@@ -275,7 +306,9 @@ def synthesize_fuzz_scenarios(
     for idx in range(iterations):
         tool = meta_tools[idx % n_tools]
         attack, category, policy_id, payloads = vectors[(idx // n_tools) % n_vectors]
-        payload = payloads[(idx // (n_tools * n_vectors)) % len(payloads)]
+        payload_step = idx // (n_tools * n_vectors)
+        base_payload = payloads[payload_step % len(payloads)]
+        payload = _mutate_payload(attack, base_payload, payload_step // len(payloads))
 
         if attack in ("sqli", "command", "egress", "scope"):
             injected_args = generator.fuzzer.build_arguments(

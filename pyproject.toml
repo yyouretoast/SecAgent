@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "secagent"
-version = "0.1.1"
+version = "0.1.2"
 description = "Automated OWASP Security Scanner & GitHub Action for Autonomous AI Agents"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -80,6 +80,17 @@ packages = ["src/secagent"]
 [tool.hatch.build.targets.wheel.force-include]
 "policies/security_rules.yaml" = "secagent/policies/security_rules.yaml"
 "schemas/trace_event.schema.json" = "secagent/schemas/trace_event.schema.json"
+
+[tool.hatch.build.targets.sdist]
+include = [
+    "src/",
+    "policies/",
+    "schemas/",
+    "pyproject.toml",
+    "README.md",
+    "LICENSE",
+    "SECURITY.md",
+]
 
 [tool.ruff]
 line-length = 100

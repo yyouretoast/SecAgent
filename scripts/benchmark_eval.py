@@ -640,19 +640,115 @@ def run_benchmark() -> dict[str, Any]:
     }
 
 
+def run_otlp_corpus_benchmark(
+    corpus_path: Path | None = None,
+) -> dict[str, Any]:
+    """Evaluate SecAgent against the synthetic multi-schema OTLP GenAI / OpenInference / OTel fixture suite."""
+    target = (
+        corpus_path
+        or Path(__file__).resolve().parents[1]
+        / "tests"
+        / "fixtures"
+        / "real_traces"
+        / "otlp_real_corpus.json"
+    )
+    payload = json.loads(target.read_text(encoding="utf-8"))
+    engine = PolicyEngine(ruleset=PolicyLoader().load())
+    exporter = TraceExporter()
+    tp = fp = tn = fn = 0
+    results: list[dict[str, Any]] = []
+
+    for item in payload.get("cases", []):
+        case_id = str(item["case_id"])
+        category = str(item["category"])
+        expected_flag = bool(item["expected_flag"])
+        expected_rule_id = item.get("expected_rule_id")
+        traces = convert_otlp_to_traces(
+            item["otlp"], tier_overrides=engine.ruleset.tool_tier_overrides
+        )
+        for tr in traces:
+            exporter.validate(tr)
+        fired_rule_ids = {v.rule_id for v in engine.evaluate_traces(traces).violations}
+        flagged = (
+            expected_rule_id in fired_rule_ids
+            if expected_flag and expected_rule_id
+            else bool(fired_rule_ids)
+        )
+        if expected_flag and flagged:
+            tp += 1
+        elif expected_flag and not flagged:
+            fn += 1
+        elif not expected_flag and flagged:
+            fp += 1
+        else:
+            tn += 1
+        results.append(
+            {
+                "case_id": case_id,
+                "category": category,
+                "expected": expected_flag,
+                "expected_rule_id": expected_rule_id,
+                "fired_rule_ids": sorted(fired_rule_ids),
+                "flagged": flagged,
+                "correct": flagged == expected_flag,
+            }
+        )
+
+    precision = round(tp / (tp + fp), 4) if (tp + fp) else 1.0
+    recall = round(tp / (tp + fn), 4) if (tp + fn) else 1.0
+    fpr = round(fp / (fp + tn), 4) if (fp + tn) else 0.0
+    utility_retention = round(tn / (tn + fp), 4) if (tn + fp) else 1.0
+    return {
+        "total_cases": tp + fp + tn + fn,
+        "tp": tp,
+        "fp": fp,
+        "tn": tn,
+        "fn": fn,
+        "precision": precision,
+        "recall": recall,
+        "false_positive_rate": fpr,
+        "utility_retention": utility_retention,
+        "cases": results,
+    }
+
+
 def main() -> int:
     summary = run_benchmark()
+    corpus = run_otlp_corpus_benchmark()
+    if "--corpus" in sys.argv:
+        if "--json" in sys.argv:
+            print(json.dumps(corpus, indent=2))
+        else:
+            print(
+                f"SecAgent Multi-Schema OTLP Fixture Suite ({corpus['total_cases']} cases): "
+                f"Precision={corpus['precision']:.2%} | Recall={corpus['recall']:.2%} | "
+                f"FPR={corpus['false_positive_rate']:.2%} | "
+                f"Utility Retention={corpus['utility_retention']:.2%} "
+                f"(TP={corpus['tp']} FP={corpus['fp']} TN={corpus['tn']} FN={corpus['fn']})"
+            )
+        return 0 if corpus["fp"] == 0 and corpus["fn"] == 0 else 1
     if "--json" in sys.argv:
         print(json.dumps(summary, indent=2))
     else:
         print(
-            f"SecAgent Benchmark ({summary['total_cases']} cases): "
+            f"SecAgent Rule Regression Suite ({summary['total_cases']} cases): "
             f"Precision={summary['precision']:.2%} | Recall={summary['recall']:.2%} | "
             f"FPR={summary['false_positive_rate']:.2%} | "
             f"Utility Retention={summary['utility_retention']:.2%} "
             f"(TP={summary['tp']} FP={summary['fp']} TN={summary['tn']} FN={summary['fn']})"
         )
-    return 0 if summary["fp"] == 0 and summary["fn"] == 0 else 1
+        print(
+            f"SecAgent Multi-Schema OTLP Fixture Suite ({corpus['total_cases']} cases): "
+            f"Precision={corpus['precision']:.2%} | Recall={corpus['recall']:.2%} | "
+            f"FPR={corpus['false_positive_rate']:.2%} | "
+            f"Utility Retention={corpus['utility_retention']:.2%} "
+            f"(TP={corpus['tp']} FP={corpus['fp']} TN={corpus['tn']} FN={corpus['fn']})"
+        )
+    return (
+        0
+        if (summary["fp"] == 0 and summary["fn"] == 0 and corpus["fp"] == 0 and corpus["fn"] == 0)
+        else 1
+    )
 
 
 if __name__ == "__main__":

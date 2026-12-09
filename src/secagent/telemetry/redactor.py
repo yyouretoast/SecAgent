@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
 from typing import Any
 
 
@@ -89,7 +90,7 @@ class PIIRedactor:
     def scrub_container(cls, obj: Any) -> Any:
         if isinstance(obj, str):
             return cls.scrub_text(obj)
-        if isinstance(obj, dict):
+        if isinstance(obj, Mapping):
             return {
                 (cls.scrub_text(key) if isinstance(key, str) else key): cls.scrub_container(value)
                 for key, value in obj.items()

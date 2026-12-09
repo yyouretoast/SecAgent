@@ -101,7 +101,7 @@
             "additionalProperties": true
           },
           "output_result": {
-            "type": ["object", "string", "number", "boolean", "null"],
+            "type": ["object", "array", "string", "number", "boolean", "null"],
             "description": "Sanitized result returned by the tool (PII scrubbed)",
             "additionalProperties": true
           },

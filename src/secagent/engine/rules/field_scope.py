@@ -37,8 +37,13 @@ def _matched_forbidden_fields(
                 hits.add(field_key)
     for _, text in iter_string_values(target):
         for field_key, pattern in forbidden_patterns.items():
-            if pattern.search(text) is not None:
+            for match in pattern.finditer(text):
+                if field_key == "pin" and re.match(
+                    r"(?i)^(?:\s*code\b|code\b)", text[match.end() :]
+                ):
+                    continue
                 hits.add(field_key)
+                break
     return hits
 
 

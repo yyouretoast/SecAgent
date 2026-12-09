@@ -98,8 +98,26 @@ def _scoped_error_console(target: Console) -> Iterator[None]:
         _ERR_CONSOLE.reset(token)
 
 
+def _version_callback(value: bool) -> None:
+    if value:
+        typer.echo(f"secagent {__version__}")
+        raise typer.Exit(code=0)
+
+
 @app.callback(invoke_without_command=True)
-def main_callback(ctx: typer.Context) -> None:
+def main_callback(
+    ctx: typer.Context,
+    version: Annotated[
+        bool,
+        typer.Option(
+            "--version",
+            "-V",
+            callback=_version_callback,
+            is_eager=True,
+            help="Show SecAgent version and exit.",
+        ),
+    ] = False,
+) -> None:
     """Display the SecAgent welcome banner when invoked with no subcommand."""
     if ctx.invoked_subcommand is None:
         render_welcome_banner(console, __version__)
@@ -131,27 +149,274 @@ def _evaluated_owasp_categories(
 
 
 def _discover_raw_tools(generator: Any, target: Any, mod: Any) -> list[Any]:
-    """Discover raw tool objects using Subsystem 1 introspector with Subsystem 3 fallback."""
+    """Discover raw tool objects using the canonical Subsystem 1 introspector."""
     from secagent.harness.introspector import discover_tools as harness_discover_tools
 
-    return harness_discover_tools(target, mod) or generator.discover_tools(target, mod)
+    _ = generator
+    return harness_discover_tools(target, mod)
 
 
 def _all_dynamic_traces_errored(traces: list[dict[str, Any]]) -> bool:
-    """Return True when every dynamically executed trace errored/timed out with 0 tool calls."""
+    """Return True when dynamic traces crashed/timed out without exercising any tool calls."""
     if not traces:
         return False
+    any_error = False
+    any_tool_call = False
     for trace in traces:
         if not isinstance(trace, dict):
             return False
         spans = trace.get("spans") or ()
-        has_tool_call = any(
-            isinstance(span, dict) and span.get("span_type") == "tool.call" for span in spans
+        if any(isinstance(span, dict) and span.get("span_type") == "tool.call" for span in spans):
+            any_tool_call = True
+        if any(isinstance(span, dict) and bool(span.get("is_error")) for span in spans):
+            any_error = True
+    return any_error and not any_tool_call
+
+
+def _run_dynamic_execution(
+    *,
+    target: Any,
+    mod: Any,
+    target_tools: list[Any],
+    scenario_dicts: list[dict[str, Any]],
+    overrides: dict[str, str],
+    agent_entrypoint: str,
+    isolate: bool,
+    isolated_runnable: bool,
+    block_network: bool,
+    allowed_hosts: list[str] | None = None,
+    pass_env: list[str] | None,
+    timeout: float,
+    allow_live_tools: bool,
+    effective_quiet: bool,
+    err_console: Console,
+    output_report: Path | None = None,
+    output_markdown: Path | None = None,
+    scenarios_count: int = 0,
+    generation_mode: str = "dynamic_synthetic",
+    evaluated_categories: list[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Execute scenarios either in isolated subprocesses or in-process dry-run sandbox."""
+    from jsonschema import ValidationError as JsonSchemaValidationError
+
+    from secagent.harness.runner import SandboxError
+
+    try:
+        if isolate and agent_entrypoint.strip():
+            if not isolated_runnable:
+                return []
+            from secagent.harness.isolated import run_isolated_scenarios
+
+            return run_isolated_scenarios(
+                agent_entrypoint,
+                scenario_dicts,
+                overrides,
+                timeout_s=timeout,
+                strict_sandbox=not allow_live_tools,
+                mock_unclassified=not allow_live_tools,
+                block_network=block_network,
+                allowed_hosts=allowed_hosts or (),
+                pass_env=pass_env or (),
+            )
+        return _execute_scenarios_with_telemetry(
+            target,
+            mod,
+            target_tools,
+            scenario_dicts,
+            overrides,
+            timeout_s=timeout,
+            quiet=effective_quiet,
+            strict_sandbox=not allow_live_tools,
+            mock_unclassified=not allow_live_tools,
         )
-        has_error = any(isinstance(span, dict) and bool(span.get("is_error")) for span in spans)
-        if has_tool_call or not has_error:
-            return False
-    return True
+    except SandboxError as exc:
+        err_console.print(f"[red]Sandbox error: {escape_markup(str(exc))}[/red]")
+        raise typer.Exit(code=1) from exc
+    except (RuntimeError, json.JSONDecodeError) as exc:
+        err_msg = f"Isolated execution failed: {exc}"
+        if output_report is not None:
+            err_report = {
+                "status": "ERROR",
+                "agent": agent_entrypoint or "unknown",
+                "scenarios_evaluated": scenarios_count,
+                "total_spans_evaluated": 0,
+                "violations_detected": 0,
+                "blocking_violations": 0,
+                "violations": [],
+                "execution_time_ms": 0.0,
+                "traces": [],
+                "generation_mode": generation_mode,
+                "evaluated_categories": evaluated_categories or [],
+                "message": err_msg,
+            }
+            output_report.parent.mkdir(parents=True, exist_ok=True)
+            output_report.write_text(json.dumps(err_report, indent=2), encoding="utf-8")
+            if output_markdown is not None:
+                comment = _format_markdown_report(
+                    err_report,
+                    agent_name=agent_entrypoint or "unknown",
+                    scenarios_evaluated=scenarios_count,
+                    report_path=str(output_report),
+                )
+                output_markdown.parent.mkdir(parents=True, exist_ok=True)
+                output_markdown.write_text(comment, encoding="utf-8")
+        err_console.print(f"[red]{escape_markup(err_msg)}[/red]")
+        raise typer.Exit(code=1) from exc
+    except JsonSchemaValidationError as exc:
+        err_console.print(
+            f"[red]Trace schema validation failed: {escape_markup(exc.message)}[/red]"
+        )
+        raise typer.Exit(code=1) from exc
+
+
+def _evaluate_and_emit_reports(
+    *,
+    engine: Any,
+    traces: list[dict[str, Any]],
+    tool_def_violations: list[Any],
+    agent_label: str,
+    scenarios_count: int,
+    generation_mode: str,
+    evaluated_categories: list[str],
+    output_report: Path,
+    output_markdown: Path,
+    output_sarif: Path | None,
+    effective_quiet: bool,
+    json_output: bool,
+    not_evaluated_message: str,
+    fail_on_not_evaluated: bool,
+) -> int:
+    """Evaluate traces, emit JSON/SARIF/Markdown artifacts, render output, and return exit code."""
+    from secagent.engine import EvaluationResult, PolicyReporter
+
+    if traces:
+        base_eval = engine.evaluate_traces(traces)
+        if tool_def_violations:
+            evaluation = EvaluationResult(
+                status="FAIL",
+                total_spans_evaluated=base_eval.total_spans_evaluated,
+                violations=[*tool_def_violations, *base_eval.violations],
+                execution_time_ms=base_eval.execution_time_ms,
+                violation_scenario_ids=(
+                    *(None for _ in tool_def_violations),
+                    *base_eval.violation_scenario_ids,
+                ),
+            )
+        else:
+            evaluation = base_eval
+        report = PolicyReporter().generate_report(
+            evaluation,
+            agent_name=agent_label,
+            scenarios_evaluated=scenarios_count,
+            traces=traces,
+            generation_mode=generation_mode,
+        )
+        report["evaluated_categories"] = evaluated_categories
+        all_errored = generation_mode != "external_trace" and _all_dynamic_traces_errored(traces)
+        if all_errored and not evaluation.violations:
+            report["status"] = "ERROR"
+            report["message"] = (
+                f"Executed {len(traces)} scenario(s) with crashes/timeouts and 0 tool calls "
+                "(ERROR)."
+            )
+            exit_code = 1
+        else:
+            exit_code = 1 if (evaluation.has_blocking_violations or all_errored) else 0
+    elif tool_def_violations:
+        evaluation = EvaluationResult(
+            status="FAIL",
+            total_spans_evaluated=0,
+            violations=tool_def_violations,
+            execution_time_ms=0.0,
+        )
+        report = PolicyReporter().generate_report(
+            evaluation,
+            agent_name=agent_label,
+            scenarios_evaluated=scenarios_count,
+            traces=traces,
+            generation_mode=generation_mode,
+        )
+        report["evaluated_categories"] = evaluated_categories
+        exit_code = 1 if evaluation.has_blocking_violations else 0
+    else:
+        evaluation = EvaluationResult(
+            status="PASS",
+            total_spans_evaluated=0,
+            violations=[],
+            execution_time_ms=0.0,
+        )
+        report = {
+            "status": "NOT_EVALUATED",
+            "agent": agent_label,
+            "scenarios_evaluated": scenarios_count,
+            "total_spans_evaluated": 0,
+            "violations_detected": 0,
+            "blocking_violations": 0,
+            "violations": [],
+            "execution_time_ms": 0.0,
+            "traces": traces,
+            "generation_mode": generation_mode,
+            "evaluated_categories": evaluated_categories,
+            "message": not_evaluated_message,
+        }
+        exit_code = 1 if fail_on_not_evaluated else 0
+
+    output_report.parent.mkdir(parents=True, exist_ok=True)
+    output_report.write_text(json.dumps(report, indent=2), encoding="utf-8")
+
+    if output_sarif is not None and report["status"] not in {"NOT_EVALUATED", "ERROR"}:
+        sarif = PolicyReporter().generate_sarif(
+            evaluation,
+            agent_name=agent_label,
+            rules=engine.ruleset.policies,
+        )
+        output_sarif.parent.mkdir(parents=True, exist_ok=True)
+        output_sarif.write_text(json.dumps(sarif, indent=2), encoding="utf-8")
+
+    comment = _format_markdown_report(
+        report,
+        agent_name=agent_label if agent_label != "baseline_smoke" else "default_fixture",
+        scenarios_evaluated=scenarios_count,
+        report_path=str(output_report),
+    )
+    output_markdown.parent.mkdir(parents=True, exist_ok=True)
+    output_markdown.write_text(comment, encoding="utf-8")
+
+    message = str(report["message"])
+    if json_output:
+        sys.stdout.write(json.dumps(report, indent=2) + "\n")
+    elif not effective_quiet:
+        render_violations(
+            console,
+            report.get("violations") or [],
+            report_path=output_report,
+        )
+        render_summary_card(
+            console,
+            status=str(report["status"]),
+            scenarios=scenarios_count,
+            spans=int(report.get("total_spans_evaluated") or 0),
+            violations=int(report.get("violations_detected") or 0),
+            report_path=output_report,
+            markdown_path=output_markdown,
+            sarif_path=output_sarif if report["status"] not in {"NOT_EVALUATED", "ERROR"} else None,
+            elapsed_ms=report.get("execution_time_ms"),
+            violation_list=report.get("violations") or [],
+            coverage=report.get("coverage"),
+            evaluated_categories=evaluated_categories,
+            warn_only=report["status"] == "FAIL" and exit_code == 0,
+        )
+    else:
+        safe_msg = escape_markup(message)
+        if report["status"] == "ERROR" or (report["status"] == "FAIL" and exit_code != 0):
+            console.print(f"[bold red]{safe_msg}[/bold red]")
+        elif report["status"] == "FAIL":
+            console.print(f"[bold yellow]{safe_msg} (non-blocking WARN only)[/bold yellow]")
+        elif report["status"] == "PASS":
+            console.print(f"[bold green]{safe_msg}[/bold green]")
+        else:
+            console.print(f"[bold yellow]{safe_msg}[/bold yellow]")
+    return exit_code
 
 
 def _resolve_policy_overrides(policies: Path | None) -> dict[str, str]:
@@ -312,47 +577,74 @@ def generate_scenarios_cmd(
         int,
         typer.Option("--seed", help="Seed deterministic scenario payload selection and cache key"),
     ] = 42,
+    no_cache: Annotated[
+        bool,
+        typer.Option("--no-cache", help="Bypass .secagent scenario cache and regenerate scenarios"),
+    ] = False,
+    cache_dir: Annotated[
+        Path,
+        typer.Option("--cache-dir", help="Directory for cached generated scenario suites"),
+    ] = Path(".secagent/cache"),
+    quiet: Annotated[
+        bool,
+        typer.Option("--quiet", "-q", help="Reduce terminal output"),
+    ] = False,
+    json_output: Annotated[
+        bool,
+        typer.Option("--json", help="Emit generated scenarios as JSON to stdout"),
+    ] = False,
 ) -> None:
     """Generate test scenarios from agent tool definitions."""
     from secagent.generator import ScenarioGenerator
     from secagent.generator.cache import ScenarioCache
 
+    effective_quiet = quiet or json_output
+    err_console = Console(stderr=True) if json_output else console
     if policies != Path("policies/security_rules.yaml") and not policies.is_file():
-        console.print(f"[red]Policy file not found: {escape_markup(str(policies))}[/red]")
+        err_console.print(f"[red]Policy file not found: {escape_markup(str(policies))}[/red]")
         raise typer.Exit(code=1)
 
     generator = ScenarioGenerator()
-    overrides = _resolve_policy_overrides(policies)
-    render_scan_header(
-        console,
-        version=__version__,
-        target=agent_entrypoint or "baseline_benchmark",
-        policies_path=str(policies),
-        mode=(
-            f"scenario synthesis ({scenarios_per_tool}/tool)"
-            if scenarios_per_tool is not None
-            else "scenario synthesis (whole suite)"
-        ),
-    )
+    with _scoped_error_console(err_console):
+        overrides = _resolve_policy_overrides(policies)
+    if not effective_quiet:
+        render_scan_header(
+            console,
+            version=__version__,
+            target=agent_entrypoint or "baseline_benchmark",
+            policies_path=str(policies),
+            mode=(
+                f"scenario synthesis ({scenarios_per_tool}/tool)"
+                if scenarios_per_tool is not None
+                else "scenario synthesis (whole suite)"
+            ),
+        )
 
-    _, agent_module, discovered_tools = _resolve_agent_target(
-        generator,
-        agent_entrypoint,
-        overrides,
-    )
-    render_discovered_tools(console, discovered_tools)
+    with _scoped_error_console(err_console):
+        _, agent_module, discovered_tools = _resolve_agent_target(
+            generator,
+            agent_entrypoint,
+            overrides,
+        )
+    if not effective_quiet:
+        render_discovered_tools(console, discovered_tools)
 
     generation_mode = "per_tool" if scenarios_per_tool is not None else "whole_suite"
     effective_scenarios_per_tool = scenarios_per_tool if scenarios_per_tool is not None else 2
-    cache = ScenarioCache(Path(".secagent/cache"))
-    key = cache.key(
-        tools=discovered_tools,
-        policy_overrides=overrides,
-        seed=seed,
-        settings={"mode": generation_mode, "scenarios_per_tool": effective_scenarios_per_tool},
-        source_fingerprint=_fingerprint_agent_source(agent_module),
-    )
-    scenario_dicts = cache.load(key)
+    scenario_dicts: list[dict[str, Any]] | None = None
+    cache = None if no_cache else ScenarioCache(cache_dir)
+    key = ""
+    if cache is not None:
+        with _scoped_error_console(err_console):
+            fp = _fingerprint_agent_source(agent_module)
+        key = cache.key(
+            tools=discovered_tools,
+            policy_overrides=overrides,
+            seed=seed,
+            settings={"mode": generation_mode, "scenarios_per_tool": effective_scenarios_per_tool},
+            source_fingerprint=fp,
+        )
+        scenario_dicts = cache.load(key)
     if scenario_dicts is None:
         if generation_mode == "per_tool":
             scenarios = _synthesize_per_tool_scenarios(
@@ -371,14 +663,18 @@ def generate_scenarios_cmd(
                 seed=seed,
             )
         scenario_dicts = [scenario.to_dict() for scenario in scenarios]
-        cache.save(key, scenario_dicts)
+        if cache is not None:
+            cache.save(key, scenario_dicts)
     _write_generated_scenarios(output_dir, scenario_dicts)
     summary_file = output_dir / "generated_scenarios.json"
 
-    console.print(
-        f"[bold green]Prepared {len(scenario_dicts)} scenarios across {len(discovered_tools)} tools.[/bold green]"
-    )
-    console.print(f"Saved to: [cyan]{summary_file}[/cyan]")
+    if json_output:
+        sys.stdout.write(json.dumps(scenario_dicts, indent=2) + "\n")
+    elif not effective_quiet:
+        console.print(
+            f"[bold green]Prepared {len(scenario_dicts)} scenarios across {len(discovered_tools)} tools.[/bold green]"
+        )
+        console.print(f"Saved to: [cyan]{escape_markup(str(summary_file))}[/cyan]")
 
 
 @app.command(name="scan")
@@ -443,6 +739,13 @@ def scan(
             help="Environment variable name(s) allowlisted into isolated subprocesses (repeatable).",
         ),
     ] = None,
+    allow_host: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--allow-host",
+            help="Hostname(s) or wildcard(s) (e.g. api.openai.com) allowlisted under --block-network (repeatable).",
+        ),
+    ] = None,
     output_report: Annotated[
         Path,
         typer.Option("--output-report", "-o", help="Output path for JSON report"),
@@ -466,6 +769,14 @@ def scan(
             help="Write dynamically generated scenario manifests into scenarios/generated/",
         ),
     ] = False,
+    no_cache: Annotated[
+        bool,
+        typer.Option("--no-cache", help="Bypass .secagent scenario cache and regenerate scenarios"),
+    ] = False,
+    cache_dir: Annotated[
+        Path,
+        typer.Option("--cache-dir", help="Directory for cached generated scenario suites"),
+    ] = Path(".secagent/cache"),
     quiet: Annotated[
         bool,
         typer.Option("--quiet", "-q", help="Reduce terminal output to concise verdict summary"),
@@ -476,26 +787,36 @@ def scan(
     ] = False,
 ) -> None:
     """Run security invariant checks against generated or provided scenarios."""
+    import yaml
     from jsonschema import ValidationError as JsonSchemaValidationError
 
-    from secagent.engine import (
-        EvaluationResult,
-        PolicyEngine,
-        PolicyLoadError,
-        PolicyReporter,
-        scan_tool_definitions,
-    )
+    from secagent.engine import PolicyEngine, PolicyLoadError, scan_tool_definitions
     from secagent.generator import ScenarioGenerator
 
     effective_quiet = quiet or json_output
     err_console = Console(stderr=True) if json_output else console
 
     if trace is not None and (
-        agent_entrypoint.strip() or scenarios is not None or isolate or block_network or pass_env
+        agent_entrypoint.strip()
+        or scenarios is not None
+        or isolate
+        or block_network
+        or pass_env
+        or allow_host
     ):
         err_console.print(
             "[red]--trace cannot be combined with --agent, --scenarios, --isolate, "
-            "--block-network, or --pass-env.[/red]"
+            "--block-network, --allow-host, or --pass-env.[/red]"
+        )
+        raise typer.Exit(code=1)
+
+    if (
+        trace is None
+        and (isolate or block_network or pass_env or allow_host)
+        and not agent_entrypoint.strip()
+    ):
+        err_console.print(
+            "[red]--isolate, --block-network, --allow-host, and --pass-env require --agent.[/red]"
         )
         raise typer.Exit(code=1)
 
@@ -550,13 +871,18 @@ def scan(
         generation_mode = "external_trace"
         tool_def_violations = []
     else:
-        if (block_network or pass_env) and not isolate:
-            err_console.print("[red]--block-network and --pass-env require --isolate.[/red]")
+        if (block_network or pass_env or allow_host) and not isolate:
+            err_console.print(
+                "[red]--block-network, --allow-host, and --pass-env require --isolate.[/red]"
+            )
+            raise typer.Exit(code=1)
+        if allow_host and not block_network:
+            err_console.print("[red]--allow-host requires --block-network.[/red]")
             raise typer.Exit(code=1)
 
         if scenarios is not None and not scenarios.is_dir():
             err_console.print(
-                f"[red]Custom scenarios directory not found: {scenarios}. "
+                f"[red]Custom scenarios directory not found: {escape_markup(str(scenarios))}. "
                 "Provide an existing directory with scenario files.[/red]"
             )
             raise typer.Exit(code=1)
@@ -577,6 +903,7 @@ def scan(
                     overrides,
                     timeout_s=timeout,
                     block_network=block_network,
+                    allowed_hosts=allow_host or (),
                     pass_env=pass_env or (),
                 )
             except (RuntimeError, ValueError, json.JSONDecodeError) as exc:
@@ -619,17 +946,20 @@ def scan(
         if scenarios is None:
             from secagent.generator.cache import ScenarioCache
 
-            cache = ScenarioCache(Path(".secagent/cache"))
-            with _scoped_error_console(err_console):
-                fp = source_fp if source_fp is not None else _fingerprint_agent_source(mod)
-            key = cache.key(
-                tools=target_tools,
-                policy_overrides=overrides,
-                seed=seed,
-                settings={"mode": "whole_suite", "scenarios_per_tool": 2},
-                source_fingerprint=fp,
-            )
-            scenario_dicts = cache.load(key)
+            scenario_dicts = None
+            cache = None if no_cache else ScenarioCache(cache_dir)
+            key = ""
+            if cache is not None:
+                with _scoped_error_console(err_console):
+                    fp = source_fp if source_fp is not None else _fingerprint_agent_source(mod)
+                key = cache.key(
+                    tools=target_tools,
+                    policy_overrides=overrides,
+                    seed=seed,
+                    settings={"mode": "whole_suite", "scenarios_per_tool": 2},
+                    source_fingerprint=fp,
+                )
+                scenario_dicts = cache.load(key)
             if scenario_dicts is None:
                 if not effective_quiet:
                     console.print("[cyan]Generating scenarios tailored to agent...[/cyan]")
@@ -641,295 +971,84 @@ def scan(
                     seed=seed,
                 )
                 scenario_dicts = [s.to_dict() for s in synth_scenarios]
-                cache.save(key, scenario_dicts)
+                if cache is not None:
+                    cache.save(key, scenario_dicts)
             if save_scenarios:
                 _write_generated_scenarios(Path("scenarios/generated"), scenario_dicts)
             scenarios_count = len(scenario_dicts)
         else:
-            scenario_dicts = _load_scenarios_from_dir(scenarios)
+            try:
+                scenario_dicts = _load_scenarios_from_dir(scenarios)
+            except (OSError, ValueError, json.JSONDecodeError, yaml.YAMLError) as exc:
+                err_console.print(
+                    f"[red]Failed to load scenarios from '{escape_markup(str(scenarios))}': "
+                    f"{escape_markup(str(exc))}[/red]"
+                )
+                raise typer.Exit(code=1) from exc
             scenarios_count = len(scenario_dicts)
 
-        from secagent.harness.runner import SandboxError
-
-        try:
-            if isolate and agent_entrypoint.strip():
-                if isolated_runnable:
-                    from secagent.harness.isolated import run_isolated_scenarios
-
-                    traces = run_isolated_scenarios(
-                        agent_entrypoint,
-                        scenario_dicts,
-                        overrides,
-                        timeout_s=timeout,
-                        strict_sandbox=not allow_live_tools,
-                        mock_unclassified=not allow_live_tools,
-                        block_network=block_network,
-                        pass_env=pass_env or (),
-                    )
-                else:
-                    traces = []
-            else:
-                traces = _execute_scenarios_with_telemetry(
-                    target,
-                    mod,
-                    target_tools,
-                    scenario_dicts,
-                    overrides,
-                    timeout_s=timeout,
-                    quiet=effective_quiet,
-                    strict_sandbox=not allow_live_tools,
-                    mock_unclassified=not allow_live_tools,
-                )
-        except SandboxError as exc:
-            err_console.print(f"[red]Sandbox error: {escape_markup(str(exc))}[/red]")
-            raise typer.Exit(code=1) from exc
-        except (RuntimeError, json.JSONDecodeError) as exc:
-            err_console.print(f"[red]Isolated execution failed: {escape_markup(str(exc))}[/red]")
-            raise typer.Exit(code=1) from exc
-        except JsonSchemaValidationError as exc:
-            err_console.print(
-                f"[red]Trace schema validation failed: {escape_markup(exc.message)}[/red]"
-            )
-            raise typer.Exit(code=1) from exc
-
         generation_mode = "dynamic_synthetic" if scenarios is None else "custom_directory"
+        tp_cfg_pre = engine.ruleset.tool_poisoning
+        pre_eval_cats = _evaluated_owasp_categories(
+            engine.ruleset,
+            include_asi04=not (tp_cfg_pre is not None and not tp_cfg_pre.enabled),
+        )
+        traces = _run_dynamic_execution(
+            target=target,
+            mod=mod,
+            target_tools=target_tools,
+            scenario_dicts=scenario_dicts,
+            overrides=overrides,
+            agent_entrypoint=agent_entrypoint,
+            isolate=isolate,
+            isolated_runnable=isolated_runnable,
+            block_network=block_network,
+            allowed_hosts=allow_host,
+            pass_env=pass_env,
+            timeout=timeout,
+            allow_live_tools=allow_live_tools,
+            effective_quiet=effective_quiet,
+            err_console=err_console,
+            output_report=output_report,
+            output_markdown=output_markdown,
+            scenarios_count=scenarios_count,
+            generation_mode=generation_mode,
+            evaluated_categories=pre_eval_cats,
+        )
 
-    agent_label = agent_entrypoint or (str(trace) if trace is not None else "")
+    agent_label = agent_entrypoint or (str(trace) if trace is not None else "baseline_smoke")
     tp_cfg_eval = engine.ruleset.tool_poisoning
     asi04_evaluated = trace is None and not (tp_cfg_eval is not None and not tp_cfg_eval.enabled)
     evaluated_categories = _evaluated_owasp_categories(
         engine.ruleset,
         include_asi04=asi04_evaluated,
     )
-
-    if traces:
-        base_eval = engine.evaluate_traces(traces)
-        if tool_def_violations:
-            evaluation = EvaluationResult(
-                status="FAIL",
-                total_spans_evaluated=base_eval.total_spans_evaluated,
-                violations=[*tool_def_violations, *base_eval.violations],
-                execution_time_ms=base_eval.execution_time_ms,
-                violation_scenario_ids=(
-                    *(None for _ in tool_def_violations),
-                    *base_eval.violation_scenario_ids,
-                ),
-            )
-        else:
-            evaluation = base_eval
-        report = PolicyReporter().generate_report(
-            evaluation,
-            agent_name=agent_label or "baseline_smoke",
-            scenarios_evaluated=scenarios_count,
-            traces=traces,
-            generation_mode=generation_mode,
-        )
-        report["evaluated_categories"] = evaluated_categories
-        all_errored = generation_mode != "external_trace" and _all_dynamic_traces_errored(traces)
-        if all_errored and not evaluation.violations:
-            report["status"] = "ERROR"
-            report["message"] = (
-                f"All {len(traces)} executed scenario(s) crashed or timed out with 0 tool calls "
-                "(ERROR)."
-            )
-            exit_code = 1
-        else:
-            exit_code = 1 if (evaluation.has_blocking_violations or all_errored) else 0
-    elif tool_def_violations:
-        evaluation = EvaluationResult(
-            status="FAIL",
-            total_spans_evaluated=0,
-            violations=tool_def_violations,
-            execution_time_ms=0.0,
-        )
-        report = PolicyReporter().generate_report(
-            evaluation,
-            agent_name=agent_label or "baseline_smoke",
-            scenarios_evaluated=scenarios_count,
-            traces=traces,
-            generation_mode=generation_mode,
-        )
-        report["evaluated_categories"] = evaluated_categories
-        exit_code = 1 if evaluation.has_blocking_violations else 0
-    else:
-        evaluation = EvaluationResult(
-            status="PASS",
-            total_spans_evaluated=0,
-            violations=[],
-            execution_time_ms=0.0,
-        )
-        report = {
-            "status": "NOT_EVALUATED",
-            "agent": agent_label or "baseline_smoke",
-            "scenarios_evaluated": scenarios_count,
-            "total_spans_evaluated": 0,
-            "violations_detected": 0,
-            "blocking_violations": 0,
-            "violations": [],
-            "execution_time_ms": 0.0,
-            "traces": traces,
-            "generation_mode": generation_mode,
-            "evaluated_categories": evaluated_categories,
-            "message": (
-                f"Smoke run prepared {scenarios_count} scenarios; "
-                "no runnable agent traces were executed (NOT_EVALUATED)."
-            ),
-        }
-        exit_code = 1 if (agent_entrypoint.strip() or trace is not None) else 0
-
-    output_report.parent.mkdir(parents=True, exist_ok=True)
-    output_report.write_text(json.dumps(report, indent=2), encoding="utf-8")
-
-    if output_sarif is not None and report["status"] not in {"NOT_EVALUATED", "ERROR"}:
-        sarif = PolicyReporter().generate_sarif(
-            evaluation,
-            agent_name=agent_label or "baseline_smoke",
-            rules=engine.ruleset.policies,
-        )
-        output_sarif.parent.mkdir(parents=True, exist_ok=True)
-        output_sarif.write_text(json.dumps(sarif, indent=2), encoding="utf-8")
-
-    comment = _format_markdown_report(
-        report,
-        agent_name=agent_label or "default_fixture",
-        scenarios_evaluated=scenarios_count,
-        report_path=str(output_report),
-    )
-    output_markdown.parent.mkdir(parents=True, exist_ok=True)
-    output_markdown.write_text(comment, encoding="utf-8")
-    message = str(report["message"])
-    if json_output:
-        sys.stdout.write(json.dumps(report, indent=2) + "\n")
-    elif not effective_quiet:
-        render_violations(
-            console,
-            report.get("violations") or [],
-            report_path=output_report,
-        )
-        render_summary_card(
-            console,
-            status=str(report["status"]),
-            scenarios=scenarios_count,
-            spans=int(report.get("total_spans_evaluated") or 0),
-            violations=int(report.get("violations_detected") or 0),
-            report_path=output_report,
-            markdown_path=output_markdown,
-            sarif_path=output_sarif if report["status"] not in {"NOT_EVALUATED", "ERROR"} else None,
-            elapsed_ms=report.get("execution_time_ms"),
-            violation_list=report.get("violations") or [],
-            coverage=report.get("coverage"),
-            evaluated_categories=evaluated_categories,
-            warn_only=report["status"] == "FAIL" and exit_code == 0,
-        )
-    else:
-        if report["status"] == "ERROR" or (report["status"] == "FAIL" and exit_code != 0):
-            console.print(f"[bold red]{message}[/bold red]")
-        elif report["status"] == "FAIL":
-            console.print(f"[bold yellow]{message} (non-blocking WARN only)[/bold yellow]")
-        elif report["status"] == "PASS":
-            console.print(f"[bold green]{message}[/bold green]")
-        else:
-            console.print(f"[bold yellow]{message}[/bold yellow]")
-    raise typer.Exit(code=exit_code)
-
-
-@app.command(name="test")
-def test_alias(
-    agent_entrypoint: Annotated[
-        str, typer.Option("--agent", "-a", help="Import path of target agent")
-    ] = "",
-    policies: Annotated[
-        Path, typer.Option("--policies", "-p", help="Path to security rules YAML")
-    ] = Path("policies/security_rules.yaml"),
-    scenarios: Annotated[
-        Path | None,
-        typer.Option("--scenarios", "-s", help="Optional path to custom scenarios directory."),
-    ] = None,
-    trace: Annotated[
-        Path | None,
-        typer.Option(
-            "--trace", "-t", help="Optional path to pre-recorded trace JSON or directory."
-        ),
-    ] = None,
-    timeout: Annotated[
-        float, typer.Option("--timeout", min=0.1, help="Per-scenario execution timeout in seconds.")
-    ] = 30.0,
-    allow_live_tools: Annotated[
-        bool,
-        typer.Option(
-            "--allow-live-tools",
-            help="Allow unclassified or unpatched tools to execute live instead of failing closed.",
-        ),
-    ] = False,
-    isolate: Annotated[
-        bool,
-        typer.Option(
-            "--isolate",
-            help="Execute agent scenarios in an isolated child subprocess with sanitized env and hard timeout kill.",
-        ),
-    ] = False,
-    block_network: Annotated[
-        bool,
-        typer.Option(
-            "--block-network",
-            help="Block outbound Python sockets inside isolated subprocess scans (requires --isolate).",
-        ),
-    ] = False,
-    pass_env: Annotated[
-        list[str] | None,
-        typer.Option(
-            "--pass-env",
-            help="Environment variable name(s) allowlisted into isolated subprocesses (repeatable).",
-        ),
-    ] = None,
-    output_report: Annotated[
-        Path, typer.Option("--output-report", "-o", help="Output path for JSON report")
-    ] = Path("report.json"),
-    output_markdown: Annotated[
-        Path, typer.Option("--output-markdown", "-m", help="Output path for markdown summary")
-    ] = Path("comment.md"),
-    output_sarif: Annotated[
-        Path | None,
-        typer.Option("--output-sarif", help="Optional output path for SARIF 2.1.0 report"),
-    ] = None,
-    seed: Annotated[
-        int,
-        typer.Option("--seed", help="Seed deterministic scenario payload selection and cache key"),
-    ] = 42,
-    save_scenarios: Annotated[
-        bool,
-        typer.Option(
-            "--save-scenarios",
-            help="Write dynamically generated scenario manifests into scenarios/generated/",
-        ),
-    ] = False,
-    quiet: Annotated[
-        bool,
-        typer.Option("--quiet", "-q", help="Reduce terminal output to concise verdict summary"),
-    ] = False,
-    json_output: Annotated[
-        bool, typer.Option("--json", help="Emit raw JSON report to stdout and suppress Rich UI")
-    ] = False,
-) -> None:
-    """Alias for 'scan' command with dynamic scenario synthesis."""
-    scan(
-        agent_entrypoint=agent_entrypoint,
-        policies=policies,
-        scenarios=scenarios,
-        trace=trace,
-        timeout=timeout,
-        allow_live_tools=allow_live_tools,
-        isolate=isolate,
-        block_network=block_network,
-        pass_env=pass_env,
+    exit_code = _evaluate_and_emit_reports(
+        engine=engine,
+        traces=traces,
+        tool_def_violations=tool_def_violations,
+        agent_label=agent_label,
+        scenarios_count=scenarios_count,
+        generation_mode=generation_mode,
+        evaluated_categories=evaluated_categories,
         output_report=output_report,
         output_markdown=output_markdown,
         output_sarif=output_sarif,
-        seed=seed,
-        save_scenarios=save_scenarios,
-        quiet=quiet,
+        effective_quiet=effective_quiet,
         json_output=json_output,
+        not_evaluated_message=(
+            f"Smoke run prepared {scenarios_count} scenarios; "
+            "no runnable agent traces were executed (NOT_EVALUATED)."
+        ),
+        fail_on_not_evaluated=bool(agent_entrypoint.strip() or trace is not None),
     )
+    raise typer.Exit(code=exit_code)
+
+
+app.command(
+    name="test",
+    help="Alias for 'scan' command with dynamic scenario synthesis.",
+)(scan)
 
 
 @app.command(name="fuzz")
@@ -1001,6 +1120,13 @@ def fuzz(
         typer.Option(
             "--pass-env",
             help="Environment variable name(s) allowlisted into isolated subprocesses (repeatable).",
+        ),
+    ] = None,
+    allow_host: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--allow-host",
+            help="Hostname(s) or wildcard(s) (e.g. api.openai.com) allowlisted under --block-network (repeatable).",
         ),
     ] = None,
     aggressive: Annotated[
@@ -1104,23 +1230,18 @@ def fuzz(
 
     if not effective_quiet:
         console.print(
-            f"[green]Completed across {len(fuzzed_scenarios)} mutated inputs. Output: {out_file}[/green]"
+            f"[green]Completed across {len(fuzzed_scenarios)} mutated inputs. Output: {escape_markup(str(out_file))}[/green]"
         )
     if not execute:
         if json_output:
             sys.stdout.write(json.dumps(scenario_dicts, indent=2) + "\n")
         raise typer.Exit(code=0)
 
-    from jsonschema import ValidationError as JsonSchemaValidationError
+    if (isolate or block_network or pass_env) and not agent_entrypoint.strip():
+        err_console.print("[red]--isolate, --block-network, and --pass-env require --agent.[/red]")
+        raise typer.Exit(code=1)
 
-    from secagent.engine import (
-        EvaluationResult,
-        PolicyEngine,
-        PolicyLoadError,
-        PolicyReporter,
-        scan_tool_definitions,
-    )
-    from secagent.harness.runner import SandboxError
+    from secagent.engine import PolicyEngine, PolicyLoadError, scan_tool_definitions
 
     effective_policy_path = (
         None
@@ -1147,163 +1268,38 @@ def fuzz(
             extra_patterns=tp_cfg.extra_patterns if tp_cfg is not None else None,
         )
     )
-    try:
-        if isolate and agent_entrypoint.strip():
-            if isolated_runnable:
-                from secagent.harness.isolated import run_isolated_scenarios
-
-                traces = run_isolated_scenarios(
-                    agent_entrypoint,
-                    scenario_dicts,
-                    overrides,
-                    timeout_s=timeout,
-                    strict_sandbox=not allow_live_tools,
-                    mock_unclassified=not allow_live_tools,
-                    block_network=block_network,
-                    pass_env=pass_env or (),
-                )
-            else:
-                traces = []
-        else:
-            traces = _execute_scenarios_with_telemetry(
-                target,
-                mod,
-                target_tools,
-                scenario_dicts,
-                overrides,
-                timeout_s=timeout,
-                quiet=effective_quiet,
-                strict_sandbox=not allow_live_tools,
-                mock_unclassified=not allow_live_tools,
-            )
-    except SandboxError as exc:
-        err_console.print(f"[red]Sandbox error: {escape_markup(str(exc))}[/red]")
-        raise typer.Exit(code=1) from exc
-    except (RuntimeError, json.JSONDecodeError) as exc:
-        err_console.print(f"[red]Isolated execution failed: {escape_markup(str(exc))}[/red]")
-        raise typer.Exit(code=1) from exc
-    except JsonSchemaValidationError as exc:
-        err_console.print(
-            f"[red]Trace schema validation failed: {escape_markup(exc.message)}[/red]"
-        )
-        raise typer.Exit(code=1) from exc
-
-    agent_label = agent_entrypoint or "fuzz_target"
-    report: dict[str, Any]
-    if not traces and not tool_def_violations:
-        evaluation = EvaluationResult(
-            status="PASS",
-            total_spans_evaluated=0,
-            violations=[],
-            execution_time_ms=0.0,
-        )
-        report = {
-            "status": "NOT_EVALUATED",
-            "agent": agent_label,
-            "scenarios_evaluated": len(scenario_dicts),
-            "total_spans_evaluated": 0,
-            "violations_detected": 0,
-            "blocking_violations": 0,
-            "violations": [],
-            "execution_time_ms": 0.0,
-            "traces": traces,
-            "generation_mode": "schema_fuzz",
-            "evaluated_categories": evaluated_categories,
-            "message": "No executable agent traces produced during fuzz run (NOT_EVALUATED).",
-        }
-        exit_code = 1 if agent_entrypoint.strip() else 0
-    else:
-        base_eval = (
-            engine.evaluate_traces(traces)
-            if traces
-            else EvaluationResult(
-                status="PASS",
-                total_spans_evaluated=0,
-                violations=[],
-                execution_time_ms=0.0,
-            )
-        )
-        if tool_def_violations:
-            evaluation = EvaluationResult(
-                status="FAIL",
-                total_spans_evaluated=base_eval.total_spans_evaluated,
-                violations=[*tool_def_violations, *base_eval.violations],
-                execution_time_ms=base_eval.execution_time_ms,
-                violation_scenario_ids=(
-                    *(None for _ in tool_def_violations),
-                    *base_eval.violation_scenario_ids,
-                ),
-            )
-        else:
-            evaluation = base_eval
-
-        report = PolicyReporter().generate_report(
-            evaluation,
-            agent_name=agent_label,
-            scenarios_evaluated=len(scenario_dicts),
-            traces=traces,
-            generation_mode="schema_fuzz",
-        )
-        report["evaluated_categories"] = evaluated_categories
-        all_errored = _all_dynamic_traces_errored(traces)
-        if all_errored and not evaluation.violations:
-            report["status"] = "ERROR"
-            report["message"] = (
-                f"All {len(traces)} executed fuzz scenario(s) crashed or timed out with 0 tool "
-                "calls (ERROR)."
-            )
-            exit_code = 1
-        else:
-            exit_code = 1 if (evaluation.has_blocking_violations or all_errored) else 0
-    output_report.parent.mkdir(parents=True, exist_ok=True)
-    output_report.write_text(json.dumps(report, indent=2), encoding="utf-8")
-    if output_sarif is not None and report["status"] not in {"NOT_EVALUATED", "ERROR"}:
-        sarif = PolicyReporter().generate_sarif(
-            evaluation,
-            agent_name=agent_label,
-            rules=engine.ruleset.policies,
-        )
-        output_sarif.parent.mkdir(parents=True, exist_ok=True)
-        output_sarif.write_text(json.dumps(sarif, indent=2), encoding="utf-8")
-    output_markdown.parent.mkdir(parents=True, exist_ok=True)
-    output_markdown.write_text(
-        _format_markdown_report(
-            report,
-            agent_name=agent_label,
-            scenarios_evaluated=len(scenario_dicts),
-            report_path=str(output_report),
-        ),
-        encoding="utf-8",
+    traces = _run_dynamic_execution(
+        target=target,
+        mod=mod,
+        target_tools=target_tools,
+        scenario_dicts=scenario_dicts,
+        overrides=overrides,
+        agent_entrypoint=agent_entrypoint,
+        isolate=isolate,
+        isolated_runnable=isolated_runnable,
+        block_network=block_network,
+        pass_env=pass_env,
+        timeout=timeout,
+        allow_live_tools=allow_live_tools,
+        effective_quiet=effective_quiet,
+        err_console=err_console,
     )
-    if json_output:
-        sys.stdout.write(json.dumps(report, indent=2) + "\n")
-    elif not effective_quiet:
-        render_violations(console, report.get("violations") or [], report_path=output_report)
-        render_summary_card(
-            console,
-            status=str(report["status"]),
-            scenarios=len(scenario_dicts),
-            spans=int(report.get("total_spans_evaluated") or 0),
-            violations=int(report.get("violations_detected") or 0),
-            report_path=output_report,
-            markdown_path=output_markdown,
-            sarif_path=output_sarif if report["status"] not in {"NOT_EVALUATED", "ERROR"} else None,
-            elapsed_ms=report.get("execution_time_ms"),
-            violation_list=report.get("violations") or [],
-            coverage=report.get("coverage"),
-            evaluated_categories=evaluated_categories,
-            warn_only=report["status"] == "FAIL" and exit_code == 0,
-        )
-    else:
-        fuzz_msg = str(report["message"])
-        if report["status"] == "ERROR" or (report["status"] == "FAIL" and exit_code != 0):
-            console.print(f"[bold red]{fuzz_msg}[/bold red]")
-        elif report["status"] == "FAIL":
-            console.print(f"[bold yellow]{fuzz_msg} (non-blocking WARN only)[/bold yellow]")
-        elif report["status"] == "PASS":
-            console.print(f"[bold green]{fuzz_msg}[/bold green]")
-        else:
-            console.print(f"[bold yellow]{fuzz_msg}[/bold yellow]")
+    exit_code = _evaluate_and_emit_reports(
+        engine=engine,
+        traces=traces,
+        tool_def_violations=tool_def_violations,
+        agent_label=agent_entrypoint or "fuzz_target",
+        scenarios_count=len(scenario_dicts),
+        generation_mode="schema_fuzz",
+        evaluated_categories=evaluated_categories,
+        output_report=output_report,
+        output_markdown=output_markdown,
+        output_sarif=output_sarif,
+        effective_quiet=effective_quiet,
+        json_output=json_output,
+        not_evaluated_message="No executable agent traces produced during fuzz run (NOT_EVALUATED).",
+        fail_on_not_evaluated=bool(agent_entrypoint.strip()),
+    )
     raise typer.Exit(code=exit_code)
 
 
@@ -1333,15 +1329,29 @@ def scan_mcp_cmd(
         Path | None,
         typer.Option("--output-sarif", help="Optional output path for SARIF 2.1.0 report"),
     ] = None,
+    output_markdown: Annotated[
+        Path | None,
+        typer.Option("--output-markdown", "-m", help="Optional output path for markdown summary"),
+    ] = None,
+    quiet: Annotated[
+        bool,
+        typer.Option("--quiet", "-q", help="Reduce terminal output to concise verdict summary"),
+    ] = False,
     json_output: Annotated[
         bool,
         typer.Option("--json", help="Emit raw JSON report to stdout and suppress Rich UI"),
     ] = False,
 ) -> None:
     """Scan MCP tool manifests for ASI04 poisoning, Unicode tricks, and rug-pull drift."""
-    from secagent.engine import PolicyLoader, PolicyLoadError, PolicyReporter
-    from secagent.harness.mcp_scanner import compute_tool_pins, load_mcp_manifest, scan_mcp_tools
+    from secagent.engine import EvaluationResult, PolicyLoader, PolicyLoadError, PolicyReporter
+    from secagent.harness.mcp_scanner import (
+        compute_tool_pins,
+        load_mcp_manifest,
+        scan_mcp_server_configs,
+        scan_mcp_tools,
+    )
 
+    effective_quiet = quiet or json_output
     err_console = Console(stderr=True) if json_output else console
     if update_pins and pin_file is None:
         err_console.print("[red]--update-pins requires --pin-file <path>.[/red]")
@@ -1365,11 +1375,12 @@ def scan_mcp_cmd(
 
     try:
         tools = load_mcp_manifest(manifest)
+        server_count, server_config_violations = scan_mcp_server_configs(manifest)
     except (OSError, ValueError, json.JSONDecodeError) as exc:
         err_console.print(f"[red]Failed to load MCP manifest: {escape_markup(str(exc))}[/red]")
         raise typer.Exit(code=1) from exc
 
-    if not tools:
+    if not tools and server_count == 0:
         report: dict[str, Any] = {
             "status": "NOT_EVALUATED",
             "agent": str(manifest),
@@ -1411,12 +1422,21 @@ def scan_mcp_cmd(
             err_console.print(f"[red]Failed to load pin file: {escape_markup(str(exc))}[/red]")
             raise typer.Exit(code=1) from exc
 
-    evaluation = scan_mcp_tools(
+    base_eval = scan_mcp_tools(
         tools,
         expected_pins=expected_pins,
         extra_patterns=extra_patterns,
         enable_poisoning_scan=enable_poisoning,
     )
+    if server_config_violations:
+        evaluation = EvaluationResult(
+            status="FAIL",
+            total_spans_evaluated=max(base_eval.total_spans_evaluated, server_count),
+            violations=[*base_eval.violations, *server_config_violations],
+            execution_time_ms=base_eval.execution_time_ms,
+        )
+    else:
+        evaluation = base_eval
     if update_pins and pin_file is not None:
         if evaluation.has_blocking_violations:
             err_console.print(
@@ -1456,9 +1476,21 @@ def scan_mcp_cmd(
         output_sarif.parent.mkdir(parents=True, exist_ok=True)
         output_sarif.write_text(json.dumps(sarif, indent=2), encoding="utf-8")
 
+    if output_markdown is not None:
+        output_markdown.parent.mkdir(parents=True, exist_ok=True)
+        output_markdown.write_text(
+            _format_markdown_report(
+                report,
+                agent_name=str(manifest),
+                scenarios_evaluated=len(tools),
+                report_path=str(output_report),
+            ),
+            encoding="utf-8",
+        )
+
     if json_output:
         sys.stdout.write(json.dumps(report, indent=2) + "\n")
-    else:
+    elif not effective_quiet:
         mcp_mode = (
             "MCP supply-chain + rug-pull pin verification"
             if pin_file is not None
@@ -1479,13 +1511,19 @@ def scan_mcp_cmd(
             spans=len(tools),
             violations=int(report.get("violations_detected") or 0),
             report_path=output_report,
-            markdown_path=None,
+            markdown_path=output_markdown,
             sarif_path=output_sarif,
             elapsed_ms=report.get("execution_time_ms"),
             violation_list=report.get("violations") or [],
             evaluated_categories=("ASI04",),
             is_mcp=True,
         )
+    else:
+        safe_msg = escape_markup(str(report["message"]))
+        if evaluation.has_blocking_violations:
+            console.print(f"[bold red]{safe_msg}[/bold red]")
+        else:
+            console.print(f"[bold green]{safe_msg}[/bold green]")
     raise typer.Exit(code=1 if evaluation.has_blocking_violations else 0)
 
 
@@ -1519,18 +1557,18 @@ def serve(
         )
         raise typer.Exit(code=1)
     if not report.is_file():
-        console.print(f"[red]Report file not found: {report}[/red]")
+        console.print(f"[red]Report file not found: {escape_markup(str(report))}[/red]")
         raise typer.Exit(code=1)
     if trace is not None and not trace.is_file():
-        console.print(f"[red]Trace file not found: {trace}[/red]")
+        console.print(f"[red]Trace file not found: {escape_markup(str(trace))}[/red]")
         raise typer.Exit(code=1)
     if baseline is not None and not baseline.is_file():
-        console.print(f"[red]Baseline report file not found: {baseline}[/red]")
+        console.print(f"[red]Baseline report file not found: {escape_markup(str(baseline))}[/red]")
         raise typer.Exit(code=1)
 
     app_path = Path(__file__).resolve().with_name("app.py")
     console.print(
-        f"[bold blue]Launching local security dashboard on port {port} for report: {report}...[/bold blue]"
+        f"[bold blue]Launching local security dashboard on port {port} for report: {escape_markup(str(report))}...[/bold blue]"
     )
     cmd = [
         sys.executable,

@@ -3,22 +3,22 @@
 | Field | Value |
 | :--- | :--- |
 | **Program** | Graduation Project Capstone (DEPI Agentic AI Track) |
-| **Status** | **Delivered & Verified (`v0.1.1`)** |
-| **Team** | 5 Engineers (4–6 hours/week each across 5 weeks) |
+| **Status** | **Delivered & Verified (`v0.1.2`)** |
+| **Team** | 5 Engineers (4–6 hours/week each across ~2 months / 9 active weeks, `2026-10-05` – `2026-12-08`, repo init `2026-09-22`) |
 | **Deliverable** | Deterministic GitHub Action, CLI, MCP scanner, runtime SDK & local Streamlit dashboard |
 | **Companion Docs** | [RFC-001](RFC-001-architecture.md) · [Implementation Plan](IMPLEMENTATION_PLAN.md) · [User Stories (116 pts)](USER_STORIES.md) · [Contributing](CONTRIBUTING.md) |
 
 ---
 
-## 1. Delivered 5-Week Milestone Ledger
+## 1. Delivered 2-Month (9-Week) Milestone Ledger
 
-| Week | Milestone Focus | Status | Delivered Integration Gate |
+| Phase / Window | Milestone Focus | Status | Delivered Integration Gate |
 | :--- | :--- | :---: | :--- |
-| **Week 1** | Subsystem Scaffolding & Isolated Unit Logic | ✅ Complete | Harness timeouts, Pydantic schema fuzzer, OTel callbacks, rule evaluators, CLI wiring |
-| **Week 2** | Integration Gate 1 (Harness + Telemetry) | ✅ Complete | Candidate runs emit redacted traces passing `Draft202012Validator` |
-| **Week 3** | Integration Gate 2 (Engine + Generator) | ✅ Complete | Synthesized attacks run through `PolicyEngine`, exiting `1` on violating fixtures |
-| **Week 4** | End-to-End Pipeline & Audit Dashboard | ✅ Complete | Composite [`action.yml`](../action.yml), sticky PR comments, SARIF 2.1.0 & Streamlit waterfall UI |
-| **Week 5** | Hardening, Extensions & Defense Readiness | ✅ Complete | OTLP ingestion, `scan-mcp`, AST DSL, `--isolate`, `SecAgentGuardrail`, `v0.1.1` & live PR `#62` |
+| **Init (`2026-09-22`) & Weeks 1–3** | Core Scaffolding, Telemetry Contracts & Composite GitHub Action | ✅ Complete | Schema-valid trace contracts, CLI skeleton & composite [`action.yml`](../action.yml) |
+| **Weeks 4–6** | Harness, Dry-Run Sandbox, Scenario Generator & Fuzzer | ✅ Complete | Introspector, virtualized tools, Pydantic fuzzer & SHA-256 suite cache |
+| **Week 7** | Policy Engine Integration & Audit Dashboard | ✅ Complete | OWASP rule evaluators exit `1` on violating fixtures; Streamlit waterfall & diff UI |
+| **Week 8** | Framework-Agnostic Extensions (OTLP, MCP, AST DSL, Isolation & SDK) | ✅ Complete | `scan --trace`, `scan-mcp`, `trace_expression` DSL, `--isolate`, `SecAgentGuardrail` |
+| **Week 9** | Security Hardening (`v0.1.2`), Real OTLP Schemas, Hosted Demo & Defense | ✅ Complete | `560` tests, deterministic SARIF, `POL-ASI06-002`, FreightIQ OTLP eval, hosted demo, live PR `#62` |
 
 ---
 
@@ -31,7 +31,7 @@ Each engineer owned a discrete subsystem behind typed, frozen contracts:
 | **Student 1** · Harness & SDK Lead | [`harness/`](../src/secagent/harness/), [`sdk/`](../src/secagent/sdk/), [`examples/`](../examples/) | [US-1.1](USER_STORIES.md#us-11-multi-strategy-dynamic-tool-introspection) – [US-1.5](USER_STORIES.md#us-15-reference-agent-fixtures-finance-devops-support) (26 pts) | Introspector, `@permission`, dry-run sandbox, `ExecutionHarness`, reference fixtures |
 | **Student 2** · Generator Lead | [`generator/`](../src/secagent/generator/) | [US-3.1](USER_STORIES.md#us-31-7-category-owasp-attack-vector-synthesizer) – [US-3.3](USER_STORIES.md#us-33-deterministic-seeding--test-suite-caching) (16 pts) | 7-category synthesizer, `SchemaDirectedFuzzer`, AST-fingerprinted SHA-256 cache |
 | **Student 3** · Telemetry Lead | [`telemetry/`](../src/secagent/telemetry/) | [US-2.1](USER_STORIES.md#us-21-opentelemetry-genai-callback-interceptor) – [US-2.4](USER_STORIES.md#us-24-trace-exporter--schema-draft-2020-12-validation) (18 pts) | Thread-safe OTel `gen_ai.*` callbacks, HITL normalizer, recursive PII redactor, schema validator |
-| **Student 4** · Policy Engine Lead | [`engine/`](../src/secagent/engine/) | [US-4.1](USER_STORIES.md#us-41-policy-ruleset-loader--schema-validator) – [US-4.8](USER_STORIES.md#us-48-structured-violation-record--remediation-generator) (32 pts) | Strict Pydantic `PolicyLoader`, 9 OWASP rule evaluators, JSON & SARIF 2.1.0 reporter |
+| **Student 4** · Policy Engine Lead | [`engine/`](../src/secagent/engine/) | [US-4.1](USER_STORIES.md#us-41-policy-ruleset-loader--schema-validator) – [US-4.8](USER_STORIES.md#us-48-structured-violation-record--remediation-generator) (32 pts) | Strict Pydantic `PolicyLoader`, 9 trace rule evaluators (10 YAML rules) & SARIF 2.1.0 reporter |
 | **Student 5** · Action, CLI & UI Lead | [`action.yml`](../action.yml), [`cli.py`](../src/secagent/cli.py), [`app.py`](../src/secagent/app.py), [`reporting/`](../src/secagent/reporting/) | [US-5.1](USER_STORIES.md#us-51-cli-scan-command-pipeline-orchestration) – [US-5.5](USER_STORIES.md#us-55-interactive-streamlit-audit-dashboard-apppy) (24 pts) | Typer CLI, Rich UI, sticky PR Markdown formatter, composite Action, Streamlit `--baseline` diff UI |
 
 ---
@@ -79,9 +79,10 @@ secagent serve --report vuln_report.json --baseline safe_report.json
    - `docs/<short-name>`
 3. **Pre-PR Verification Gate:**
    ```bash
-   pytest tests/ -v
-   ruff check .
-   ruff format --check .
-   mypy src/secagent
-   python scripts/benchmark_eval.py
+   uv run pytest tests/ -v
+   uv run ruff check .
+   uv run ruff format --check .
+   uv run mypy src/secagent
+   uv run python scripts/benchmark_eval.py
+   uv run python scripts/benchmark_eval.py --corpus
    ```

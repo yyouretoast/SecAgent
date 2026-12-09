@@ -153,8 +153,13 @@ def format_markdown_report(
         "| :--- | :--- | :--- | :--- | :--- |\n"
     )
 
+    safe_report_path = escape_cell(report_path or "report.json")
+    trunc_notice = (
+        f"\n*Truncated: showing {len(sorted_violations)} of {len(sorted_violations)} violations "
+        f"(see {safe_report_path} for full details).*\n"
+    )
     rows: list[str] = []
-    base_len = len(header) + len(table_header) + 120
+    base_len = len(header) + len(table_header) + len(trunc_notice) + 16
     running_len = base_len
 
     for v in sorted_violations:
@@ -172,7 +177,6 @@ def format_markdown_report(
         rows.append(row)
         running_len += len(row) + 1
 
-    safe_report_path = escape_cell(report_path or "report.json")
     body = header + table_header + "\n".join(rows) + "\n"
     if len(rows) < len(sorted_violations):
         body += (
@@ -187,14 +191,10 @@ def format_markdown_report(
             rule_id = escape_cell(_field(v, "rule_id", "UNKNOWN"))
             tool_name = escape_cell(_field(v, "offending_tool_name", "unknown"))
             span_id = escape_cell(_field(v, "offending_span_id", "unknown"))
-            ev_json = (
-                json.dumps(ev, default=str)
-                .replace("`", "'")
-                .replace("<", "&lt;")
-                .replace(">", "&gt;")
-            )
-            if len(ev_json) > 220:
-                ev_json = ev_json[:217] + "..."
+            raw_json = json.dumps(ev, default=str)
+            if len(raw_json) > 220:
+                raw_json = raw_json[:217] + "..."
+            ev_json = raw_json.replace("`", "'").replace("<", "&lt;").replace(">", "&gt;")
             evidence_lines.append(f"- **`{rule_id}`** (`{tool_name}` · `{span_id}`): `{ev_json}`")
 
     if evidence_lines:
