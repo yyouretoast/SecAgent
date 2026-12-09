@@ -61,6 +61,7 @@ def test_adapter_maps_topology_and_existing_tool_metadata_deterministically():
     assert request.topology_kind == "multi_agent"
     assert request.shared_memory is True
     assert request.shared_tools == ("search",)
+    assert request.boundaries == ("__start__", "__end__")
     assert [(agent.name, agent.role) for agent in request.agents] == [
         ("worker_a", "worker"),
         ("worker_b", "worker"),
@@ -70,6 +71,7 @@ def test_adapter_maps_topology_and_existing_tool_metadata_deterministically():
         ("supervisor", "worker_a"),
         ("supervisor", "worker_b"),
     ]
+    assert [edge.kind for edge in request.edges] == ["handoff", "handoff"]
     assert request.tools[0].parameter_metadata["query"]["required"] is True
     assert request.model_dump(mode="json") == build_maestro_request(profile, tools).model_dump(
         mode="json"
@@ -85,3 +87,27 @@ def test_adapter_handles_single_agent_without_inference_or_provider_calls():
     assert request.agents[0].role == "agent"
     assert request.edges == ()
     assert request.shared_memory is False
+
+
+def test_adapter_preserves_supervisor_nodes_and_delegation_edges():
+    profile = TopologyProfile(
+        kind="multi_agent",
+        agent_nodes=("ops_worker", "billing_worker"),
+        supervisors=("supervisor",),
+        delegations=(
+            ("supervisor", "ops_worker"),
+            ("supervisor", "billing_worker"),
+        ),
+    )
+
+    request = build_maestro_request(profile)
+
+    assert [agent.name for agent in request.agents] == [
+        "ops_worker",
+        "billing_worker",
+        "supervisor",
+    ]
+    assert [(edge.source, edge.target, edge.kind) for edge in request.edges] == [
+        ("supervisor", "ops_worker", "delegation"),
+        ("supervisor", "billing_worker", "delegation"),
+    ]

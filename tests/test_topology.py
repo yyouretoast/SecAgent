@@ -155,6 +155,7 @@ def test_supervisor_with_two_worker_subgraphs_is_multi_agent():
     assert profile.is_multi_agent
     assert profile.agent_nodes == ("billing", "ops")
     assert profile.supervisors == ("supervisor",)
+    assert profile.delegations == (("supervisor", "billing"), ("supervisor", "ops"))
     assert profile.handoffs == ()
     assert profile.signals == (SIGNAL_MULTIPLE_AGENTS, SIGNAL_DELEGATION, SIGNAL_SHARED_TOOLS)
 

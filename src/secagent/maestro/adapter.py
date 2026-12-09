@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterable, Mapping
 from typing import Any
 
-from secagent.harness.topology import TopologyProfile
+from secagent.harness.topology import BOUNDARY_NODES, TopologyProfile
 from secagent.maestro.models import MaestroAgent, MaestroEdge, MaestroRequest, MaestroTool
 
 
@@ -45,6 +45,7 @@ def build_maestro_request(
     topology ownership in Student 1's harness subsystem.
     """
 
+    agent_names = tuple(dict.fromkeys((*profile.agent_nodes, *profile.supervisors)))
     agents = tuple(
         MaestroAgent(
             name=name,
@@ -56,11 +57,19 @@ def build_maestro_request(
                 else "agent"
             ),
         )
-        for name in profile.agent_nodes
+        for name in agent_names
     )
     edges = tuple(
-        MaestroEdge(source=source, target=target, kind="handoff")
-        for source, target in profile.handoffs
+        [
+            *(
+                MaestroEdge(source=source, target=target, kind="delegation")
+                for source, target in profile.delegations
+            ),
+            *(
+                MaestroEdge(source=source, target=target, kind="handoff")
+                for source, target in profile.handoffs
+            ),
+        ]
     )
     tool_models = tuple(_tool_model(tool) for tool in tools)
 
@@ -70,6 +79,7 @@ def build_maestro_request(
         signals=profile.signals,
         agents=agents,
         edges=edges,
+        boundaries=BOUNDARY_NODES,
         tools=tool_models,
         shared_tools=profile.shared_tools,
         shared_memory="shared_memory" in profile.signals,

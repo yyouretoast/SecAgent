@@ -62,6 +62,7 @@ class MaestroRequest(_MaestroModel):
     signals: tuple[str, ...] = ()
     agents: tuple[MaestroAgent, ...] = ()
     edges: tuple[MaestroEdge, ...] = ()
+    boundaries: tuple[str, ...] = ("__start__", "__end__")
     tools: tuple[MaestroTool, ...] = ()
     shared_tools: tuple[str, ...] = ()
     shared_memory: bool = False

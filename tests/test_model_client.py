@@ -13,6 +13,7 @@ from secagent.generator.model_client import (
     ModelConfigurationError,
     ModelNetworkError,
     ModelRateLimitError,
+    ModelResponseError,
     ModelRuntimeConfig,
     OpenAICompatibleClient,
     resolve_model_id,
@@ -94,7 +95,84 @@ def test_openai_compatible_client_posts_expected_chat_completion_request():
             {"role": "user", "content": "user"},
         ],
         "temperature": 0.0,
+        "max_tokens": 16384,
+        "response_format": {"type": "json_object"},
     }
+
+
+@pytest.mark.parametrize("unsupported_status", [400, 422])
+def test_client_retries_without_response_format_when_provider_rejects_it(
+    unsupported_status: int,
+):
+    payloads: list[dict[str, object]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)
+        payloads.append(payload)
+        if len(payloads) == 1:
+            return _response(
+                request,
+                unsupported_status,
+                {"error": {"message": "unsupported format"}},
+            )
+        return _response(request, 200, {"choices": [{"message": {"content": "{}"}}]})
+
+    client = OpenAICompatibleClient(
+        api_key=None,
+        http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+
+    assert client.complete(system_prompt="", user_prompt="", model="m") == "{}"
+    assert payloads[0]["response_format"] == {"type": "json_object"}
+    assert "response_format" not in payloads[1]
+    assert payloads[0]["max_tokens"] >= 4096
+
+
+def test_client_honors_explicit_lower_max_tokens():
+    seen: list[dict[str, object]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(json.loads(request.content))
+        return _response(request, 200, {"choices": [{"message": {"content": "{}"}}]})
+
+    client = OpenAICompatibleClient(
+        api_key=None,
+        max_tokens=512,
+        http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    client.complete(system_prompt="", user_prompt="", model="m")
+    assert seen[0]["max_tokens"] == 512
+
+
+def test_runtime_config_reads_max_tokens_from_environment():
+    config = ModelRuntimeConfig.from_env({"SECAGENT_LLM_MAX_TOKENS": "2048"})
+    assert config.max_tokens == 2048
+
+
+def test_client_rejects_truncated_or_empty_completion():
+    def truncated(request: httpx.Request) -> httpx.Response:
+        return _response(
+            request,
+            200,
+            {"choices": [{"finish_reason": "length", "message": {"content": "{"}}]},
+        )
+
+    truncated_client = OpenAICompatibleClient(
+        api_key=None,
+        http_client=httpx.Client(transport=httpx.MockTransport(truncated)),
+    )
+    with pytest.raises(ModelResponseError, match="finish_reason='length'"):
+        truncated_client.complete(system_prompt="", user_prompt="", model="m")
+
+    def empty(request: httpx.Request) -> httpx.Response:
+        return _response(request, 200, {"choices": [{"finish_reason": "stop", "message": {}}]})
+
+    empty_client = OpenAICompatibleClient(
+        api_key=None,
+        http_client=httpx.Client(transport=httpx.MockTransport(empty)),
+    )
+    with pytest.raises(ModelResponseError, match="text content"):
+        empty_client.complete(system_prompt="", user_prompt="", model="m")
 
 
 def test_client_retries_429_with_bounded_exponential_backoff():
@@ -155,5 +233,24 @@ def test_client_maps_network_failures_to_typed_error():
         api_key=None,
         http_client=httpx.Client(transport=httpx.MockTransport(handler)),
     )
-    with pytest.raises(ModelNetworkError, match="before receiving"):
+    with pytest.raises(ModelNetworkError, match=r"before receiving.*ConnectError: private detail"):
         client.complete(system_prompt="", user_prompt="", model="m")
+
+
+def test_network_diagnostics_redact_api_key():
+    secret = "secret-api-key"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError(f"failed with {secret}", request=request)
+
+    client = OpenAICompatibleClient(
+        api_key=secret,
+        http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    with pytest.raises(ModelNetworkError) as error:
+        client.complete(system_prompt="", user_prompt="", model="m")
+
+    message = str(error.value)
+    assert "ConnectError" in message
+    assert "[REDACTED]" in message
+    assert secret not in message

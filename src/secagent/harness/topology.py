@@ -18,7 +18,8 @@ SIGNAL_SHARED_MEMORY = "shared_memory"
 
 TopologyKind = Literal["single_agent", "multi_agent"]
 
-_BOUNDARY_NODES = frozenset({"__start__", "__end__"})
+BOUNDARY_NODES = ("__start__", "__end__")
+_BOUNDARY_NODES = frozenset(BOUNDARY_NODES)
 
 
 @dataclass(frozen=True)
@@ -26,6 +27,7 @@ class TopologyProfile:
     kind: TopologyKind
     agent_nodes: tuple[str, ...] = ()
     supervisors: tuple[str, ...] = ()
+    delegations: tuple[tuple[str, str], ...] = ()
     handoffs: tuple[tuple[str, str], ...] = ()
     shared_tools: tuple[str, ...] = ()
     signals: tuple[str, ...] = ()
@@ -41,6 +43,7 @@ class TopologyProfile:
             "inspectable": self.inspectable,
             "agent_nodes": list(self.agent_nodes),
             "supervisors": list(self.supervisors),
+            "delegations": [list(pair) for pair in self.delegations],
             "handoffs": [list(pair) for pair in self.handoffs],
             "shared_tools": list(self.shared_tools),
             "signals": list(self.signals),
@@ -119,6 +122,7 @@ def classify_topology(target: Any) -> TopologyProfile:
     supervisors = sorted(
         source for source, dests in targets_by_source.items() if len(dests & agents) >= 2
     )
+    delegations = sorted((s, d) for s, d in edges if s in supervisors and d in agents)
     handoffs = sorted((s, d) for s, d in edges if s in agents and d in agents and s != d)
 
     tool_counts = Counter(
@@ -143,6 +147,7 @@ def classify_topology(target: Any) -> TopologyProfile:
         kind="multi_agent" if signals else "single_agent",
         agent_nodes=tuple(sorted(agents)),
         supervisors=tuple(supervisors),
+        delegations=tuple(delegations),
         handoffs=tuple(handoffs),
         shared_tools=tuple(shared_tools),
         signals=tuple(signals),
@@ -151,6 +156,7 @@ def classify_topology(target: Any) -> TopologyProfile:
 
 __all__ = [
     "AGENT_METADATA_KEY",
+    "BOUNDARY_NODES",
     "SIGNAL_DELEGATION",
     "SIGNAL_HANDOFF",
     "SIGNAL_MULTIPLE_AGENTS",

@@ -217,13 +217,13 @@ def _validate_maestro_runtime() -> None:
             )
 
 
-def _create_model_client() -> Any:
+def _create_model_client(*, max_tokens: int | None = None) -> Any:
     """Create the configured provider-neutral client, with a test seam."""
     if _model_client_factory is not None:
         return _model_client_factory()
     from secagent.generator.model_client import OpenAICompatibleClient
 
-    return OpenAICompatibleClient.from_env()
+    return OpenAICompatibleClient.from_env(max_tokens=max_tokens)
 
 
 def _maestro_generate_command(
@@ -351,6 +351,14 @@ def generate_scenarios_cmd(
         str | None,
         typer.Option("--model", help="Model ID for MAESTRO generation (or SECAGENT_LLM_MODEL)"),
     ] = None,
+    max_tokens: Annotated[
+        int | None,
+        typer.Option(
+            "--max-tokens",
+            min=1,
+            help="Maximum model output tokens (or SECAGENT_LLM_MAX_TOKENS)",
+        ),
+    ] = None,
     payload_model: Annotated[
         str | None,
         typer.Option("--payload-model", help="Optional separate payload-synthesis model ID"),
@@ -440,7 +448,7 @@ def generate_scenarios_cmd(
             client: Any = None
             try:
                 _validate_maestro_runtime()
-                client = _create_model_client()
+                client = _create_model_client(max_tokens=max_tokens)
                 result = MaestroScenarioGenerator(client).generate(
                     request=request,
                     baseline_scenarios=scenarios,

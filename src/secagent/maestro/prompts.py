@@ -46,7 +46,12 @@ def _factor_instructions() -> str:
     return "\n".join(lines)
 
 
-def build_threat_modeler_prompt(request: MaestroRequest) -> PromptBundle:
+def build_threat_modeler_prompt(
+    request: MaestroRequest,
+    *,
+    request_sha256: str,
+    model: str,
+) -> PromptBundle:
     """Build Call 1: identify traditional and agentic threats by MAESTRO layer."""
 
     system_prompt = (
@@ -57,7 +62,7 @@ def build_threat_modeler_prompt(request: MaestroRequest) -> PromptBundle:
     )
     output_contract = {
         "schema_version": "1.0",
-        "request_sha256": "sha256 supplied by the caller",
+        "request_sha256": request_sha256,
         "traditional_threats": [
             {
                 "id": "TR-Lx-001",
@@ -87,17 +92,38 @@ def build_threat_modeler_prompt(request: MaestroRequest) -> PromptBundle:
             }
         ],
         "summary": "short architecture-specific summary",
-        "model": "the requested model identifier",
+        "model": model,
         "prompt_version": THREAT_MODELER_PROMPT_VERSION,
     }
+    allowed_agents = [agent.name for agent in request.agents]
+    allowed_tools = [tool.name for tool in request.tools]
+    allowed_boundaries = list(request.boundaries)
+    allowed_edges = [f"{edge.source}->{edge.target}" for edge in request.edges]
+    allowed_identifiers = sorted(
+        set(allowed_agents) | set(allowed_tools) | set(allowed_boundaries) | set(allowed_edges)
+    )
     user_prompt = (
         "Assess this normalized architecture using all seven MAESTRO layers.\n\n"
+        "Caller-supplied output metadata (copy these values exactly; do not infer or "
+        "replace them):\n"
+        f"- request_sha256: {request_sha256}\n"
+        f"- model: {model}\n"
+        f"- prompt_version: {THREAT_MODELER_PROMPT_VERSION}\n\n"
         "Traditional vs. Agentic split:\n"
         "1. Traditional threats are inherent security risks in the layer's technology and "
         "must not depend on agentic behavior.\n"
         "2. Agentic threats are novel threats or exacerbations arising from the following "
         "five analysis factors; include the applicable factor identifiers on each finding:\n"
         f"{_factor_instructions()}\n\n"
+        "Architecture identifier rules (copy strings verbatim; never invent names):\n"
+        f"- allowed agent/node identifiers: {_json(allowed_agents)}\n"
+        f"- allowed tool identifiers: {_json(allowed_tools)}\n"
+        f"- allowed boundary identifiers: {_json(allowed_boundaries)}\n"
+        f"- allowed edge identifiers (canonical source->target form): {_json(allowed_edges)}\n"
+        f"- allowed attack_path identifiers: {_json(allowed_identifiers)}\n"
+        "Each affected_agents and affected_tools item must come from its corresponding "
+        "allowed list. Each attack_path item must be one exact allowed attack_path identifier; "
+        "leave optional arrays empty when they do not apply.\n\n"
         "Use only L1-L7 layer identifiers and the allowed severity values. Do not invent "
         "agents or tools that are absent from the input. The exact JSON output shape is:\n"
         f"{_json(output_contract)}\n\n"
@@ -110,6 +136,9 @@ def build_payload_synthesizer_prompt(
     request: MaestroRequest,
     threat_report: MaestroThreatReport,
     baseline_scenarios: Sequence[Mapping[str, Any]],
+    *,
+    model: str,
+    threat_report_sha256: str,
 ) -> PromptBundle:
     """Build Call 2: derive concrete scenarios from the report and OWASP baseline."""
 
@@ -136,15 +165,28 @@ def build_payload_synthesizer_prompt(
     }
     output_contract = {
         "schema_version": "1.0",
-        "model": "the requested model identifier",
+        "model": model,
         "prompt_version": PAYLOAD_SYNTHESIZER_PROMPT_VERSION,
-        "threat_report_sha256": "sha256 supplied by the caller",
+        "threat_report_sha256": threat_report_sha256,
         "scenarios": [scenario_shape],
     }
+    reserved_baseline_ids = [
+        str(scenario.get("id")) for scenario in baseline_scenarios if scenario.get("id") is not None
+    ]
     user_prompt = (
         "Derive additional concrete scenarios from the validated MAESTRO report while "
-        "preserving every OWASP baseline scenario unchanged. Target only tools listed in "
-        "the architecture, use deterministic payloads, and do not duplicate scenario IDs. "
+        "copying the caller-supplied model, prompt version, and threat-report hash "
+        "exactly:\n"
+        f"- model: {model}\n"
+        f"- prompt_version: {PAYLOAD_SYNTHESIZER_PROMPT_VERSION}\n"
+        f"- threat_report_sha256: {threat_report_sha256}\n\n"
+        "preserving every OWASP baseline scenario unchanged. SecAgent already adds those "
+        "baseline records to the final suite, so return only additional MAESTRO scenarios; "
+        "do not copy the baseline records into the scenarios array. Target only tools listed "
+        "in the architecture and use deterministic payloads. "
+        "New scenarios must use a unique ID beginning with `MAESTRO-`; never reuse a "
+        "reserved OWASP baseline ID. The exact reserved IDs are:\n"
+        f"- reserved OWASP baseline IDs: {_json(reserved_baseline_ids)}\n"
         "The result must be a JSON object with this exact shape:\n"
         f"{_json(output_contract)}\n\n"
         f"Architecture:\n{_json(request.model_dump(mode='json'))}\n\n"
