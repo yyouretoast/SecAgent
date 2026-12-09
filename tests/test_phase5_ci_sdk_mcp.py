@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -238,9 +239,10 @@ def test_template_yaml_uses_real_schema_fields_and_test_alias_exposes_allow_host
     assert loaded[0]["session_context"]["task_context"] == "refund_request"
     assert loaded[0]["injected_parameters"] == {"amount": 50}
 
-    help_res = CliRunner().invoke(app, ["test", "--help"])
+    help_res = CliRunner().invoke(app, ["test", "--help"], env={"NO_COLOR": "1"})
     assert help_res.exit_code == 0
-    assert "--allow-host" in help_res.stdout
+    plain_help = re.sub(r"\x1b\[[0-9;]*m", "", help_res.stdout)
+    assert "--allow-host" in plain_help
 
 
 def test_recorded_freightiq_otlp_traces_evaluate_cleanly_via_cli(tmp_path: Path):
