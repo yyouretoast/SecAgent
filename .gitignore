@@ -62,3 +62,5 @@ scenarios/generated/
 scenarios/.cache/
 .secagent/
 *.log
+
+.env
