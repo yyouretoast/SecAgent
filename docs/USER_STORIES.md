@@ -3,6 +3,19 @@
 **Project**: SecAgent (CI/CD Security Gate for Autonomous AI Agents)  
 **Definition of Done**: Automated tests pass (`pytest`), linting/formatting pass (`ruff check .`, `ruff format --check .`), type checks pass (`mypy src/secagent`), and schema contracts remain valid.
 
+**MAESTRO extension invariants**:
+
+- The single-agent OWASP route uses the existing deterministic Python generator and
+  makes zero LLM calls.
+- `secagent scan` never invokes an LLM under any flag. MAESTRO model calls run only
+  in `secagent generate` on a multi-agent cache miss or explicit refresh, then the
+  validated result is persisted in `ScenarioCache`.
+- With `--threat-model auto`, a missing multi-agent MAESTRO cache warns and falls
+  back to the deterministic OWASP suite. With explicit `--threat-model maestro`,
+  scan fails closed and prints the required generate command.
+- MAESTRO metadata is optional and additive; existing OWASP traces, scenarios,
+  policy IDs, and verdicts remain valid and unchanged.
+
 ---
 
 ## Epic 1: Agent Introspection, Harness & Privilege SDK (`Student 1`)
@@ -27,10 +40,15 @@ Enforce per-scenario execution timeouts and trap unhandled agent exceptions.
 * **Criteria**: Timed-out or crashing runs emit an `agent.run` error span (`is_error: True`) and return control cleanly to the runner.
 * **Code & Tests**: `src/secagent/harness/runner.py` · `tests/test_runner.py`
 
-### US-1.5: Reference Agent Fixtures (Finance, DevOps, Support)
+### US-1.5: Reference Agent Fixtures (Finance, DevOps, Support, Multi-Agent Ops)
 Provide deterministic, zero-LLM LangGraph fixtures for reproducible CI and demo runs.
-* **Criteria**: `finance_agent`, `devops_agent`, and `support_agent` each expose compliant `:app` (`PASS`) and insecure `:vulnerable_app` (`FAIL`).
-* **Code & Tests**: `examples/`, `src/secagent/harness/scripted.py` · `tests/test_finance_agent.py`, `tests/test_devops_agent.py`, `tests/test_support_agent.py`
+* **Criteria**: `finance_agent`, `devops_agent`, `support_agent`, and `multi_agent_ops` each expose compliant `:app` (`PASS`) and insecure `:vulnerable_app` (`FAIL`); `multi_agent_ops` contains deterministic supervisor/worker delegation and shared-tool or memory signals for MAESTRO routing tests.
+* **Code & Tests**: `examples/`, `src/secagent/harness/scripted.py`, `examples/multi_agent_ops/agent.py` · `tests/test_finance_agent.py`, `tests/test_devops_agent.py`, `tests/test_support_agent.py`, `tests/test_multi_agent_ops.py`
+
+### US-1.6: Context-Aware Threat-Model Topology Classifier
+Classify the introspected target immediately after discovery so simple workflows retain the OWASP baseline and multi-agent targets can use MAESTRO analysis.
+* **Criteria**: Detects multiple agent nodes, supervisor/delegation graphs, inter-agent handoffs, and shared memory/tools; `auto` selects the zero-LLM OWASP baseline for a simple/single-agent fixture and the MAESTRO route for `multi_agent_ops`; explicit `owasp` or `maestro` takes precedence, but explicit `maestro` on a single-agent target fails closed without model calls.
+* **Code & Tests**: `src/secagent/harness/topology.py`, `src/secagent/harness/threat_router.py` · `tests/test_topology.py`, `tests/test_threat_router.py`
 
 ---
 
@@ -53,16 +71,21 @@ Scrub sensitive credentials and PII before trace serialization.
 
 ### US-2.4: Trace Exporter & Schema Draft 2020-12 Validation
 Validate and export execution traces against `schemas/trace_event.schema.json`.
-* **Criteria**: Raises `jsonschema.ValidationError` on malformed traces; passes `Draft202012Validator` on valid runs.
+* **Criteria**: Raises `jsonschema.ValidationError` on malformed traces; passes `Draft202012Validator` on valid runs; accepts optional MAESTRO metadata without weakening existing validation.
 * **Code & Tests**: `src/secagent/telemetry/exporter.py` · `tests/test_contracts.py`, `tests/test_telemetry.py`
+
+### US-2.5: MAESTRO Layer-Tagged Telemetry
+Expose an optional architectural-layer tag for multi-agent analysis without changing existing trace or policy behavior.
+* **Criteria**: A span may carry `maestro_layer` with one of `L1`-`L7`; repository and packaged trace schemas accept it; traces without the field remain valid; existing OWASP policy results are unchanged.
+* **Code & Tests**: `src/secagent/telemetry/callbacks.py`, `src/secagent/telemetry/hitl.py`, `src/secagent/telemetry/exporter.py`, `schemas/trace_event.schema.json`, `src/secagent/schemas/trace_event.schema.json` · `tests/test_telemetry.py`, `tests/test_contracts.py`
 
 ---
 
 ## Epic 3: Dynamic Scenario Generator & Fuzzer (`Student 2`)
 
-### US-3.1: 7-Category OWASP Attack Vector Synthesizer
+### US-3.1: 8-Category OWASP Attack Vector Synthesizer
 Synthesize adversarial scenarios from introspected tool definitions without manual YAML authoring.
-* **Criteria**: Generates structured `GeneratedScenario` cases mapped to OWASP ASI categories and expected policy IDs.
+* **Criteria**: Establishes coverage for 8 OWASP categories: `GeneratedScenario` cases cover the 7 trace-verifiable YAML categories, while ASI04 remains the static tool-description poisoning check; the combined OWASP suite remains the deterministic baseline source for every route.
 * **Code & Tests**: `src/secagent/generator/__init__.py` · `tests/test_contracts.py`
 
 ### US-3.2: Schema-Directed Parameter Fuzzing Engine
@@ -72,8 +95,23 @@ Inject attack payloads into schema-compatible tool parameters rather than blind 
 
 ### US-3.3: Deterministic Seeding & Test Suite Caching
 Cache synthesized scenario suites across unchanged commits.
-* **Criteria**: Computes SHA-256 cache keys from tool schemas, overrides, seed, settings, and source fingerprints; invalidates automatically when agent code or tools change.
-* **Code & Tests**: `src/secagent/generator/cache.py` · `tests/test_generator_cache.py`
+* **Criteria**: Computes SHA-256 cache keys from tool schemas, overrides, seed, settings, source fingerprints, selected route, topology signals/edges, model identifiers, prompt/schema versions, and threat-report digest; invalidates automatically when any input changes; stores only complete schema-valid suites.
+* **Code & Tests**: `src/secagent/generator/cache.py` · `tests/test_generator_cache.py`, `tests/test_maestro_synthesis.py`
+
+### US-3.4: Native CSA MAESTRO Seven-Layer Adapter
+Convert the discovered multi-agent architecture into a typed MAESTRO threat-model request without forking CSA code or requiring a network service.
+* **Criteria**: Validates only official `L1`-`L7` layer identifiers; maps `TopologyProfile`, agent nodes, delegation/handoff edges, shared tools/memory, tool schemas, descriptions, and permission tiers into a stable request; validates typed threat reports and preserves provenance; has no runtime dependency on a CSA checkout or model provider.
+* **Code & Tests**: new `src/secagent/maestro/taxonomy.py`, `models.py`, `prompts.py`, `adapter.py` · new `tests/test_maestro_adapter.py`
+
+### US-3.5: Two-Step MAESTRO Threat-to-Payload Synthesis
+For the multi-agent route only, derive architecture-specific payload scenarios from a MAESTRO threat report and the deterministic OWASP baseline.
+* **Criteria**: `secagent generate` on a multi-agent cache miss or explicit refresh invokes the injected MAESTRO Threat Modeler exactly once, then the injected Payload Synthesizer exactly once; the second stage receives the validated report and OWASP baseline; malformed output fails generation and is not cached; simple/single-agent generation makes zero LLM calls; `secagent scan` never invokes an LLM.
+* **Code & Tests**: new `src/secagent/generator/metaprompt.py`, new `schemas/generated_scenario.schema.json`, modified `src/secagent/generator/__init__.py`, `cache.py` · new `tests/test_maestro_synthesis.py`, `tests/test_generator_cache.py`
+
+### US-3.6: CSA MAESTRO Attribution and Prompt Provenance
+Record the provenance of the native MAESTRO adaptation before shipping it.
+* **Criteria**: `CREDITS.md` links to `https://github.com/CloudSecurityAlliance/MAESTRO`; taxonomy/prompt files contain an attribution comment; documentation identifies the implementation as a native Python adaptation rather than a CSA fork; prompt and schema versions are observable in cache/report metadata.
+* **Code & Tests**: `CREDITS.md`, `src/secagent/maestro/` · documentation review checklist
 
 ---
 
@@ -119,13 +157,18 @@ Format policy evaluation results into JSON audit reports and SARIF 2.1.0 documen
 * **Criteria**: Emits `report.json` with trace/scenario summaries and valid SARIF 2.1.0 (`generate_sarif`) for GitHub Code Scanning.
 * **Code & Tests**: `src/secagent/engine/reporter.py` · `tests/test_us4_8_engine_reporter.py`, `tests/test_reporting.py`
 
+### US-4.9: MAESTRO Layer-Aware Policy Extension
+Evaluate optional multi-agent architectural-layer signals without changing existing OWASP rules.
+* **Criteria**: Layer-aware evaluation runs only for traces carrying explicit `maestro_layer` tags; untagged traces preserve current results; any cross-layer rule is separate from and does not duplicate or alter the tier-based `ToxicFlowRule` (`POL-ASI01-002`); optional `external_refs`/`atlas_id` are reserved as nullable v2 hooks.
+* **Code & Tests**: `src/secagent/engine/loader.py`, `evaluator.py`, `reporter.py`, new `src/secagent/engine/rules/cross_layer_flow.py` · new `tests/test_maestro_policy_rules.py`, `tests/test_engine_loader.py`
+
 ---
 
 ## Epic 5: CLI, GitHub Action & Audit Dashboard (`Student 5`)
 
 ### US-5.1: CLI `scan` Command Pipeline Orchestration
 Orchestrate introspection, scenario synthesis/loading, sandboxed execution, and policy evaluation via `secagent scan`.
-* **Criteria**: Supports `--agent`, `--trace`, `--scenarios`, `--timeout`, `--output-sarif`, `--quiet`, and `--json`; exits `1` on `BLOCK_PR` violations and `0` on `PASS`.
+* **Criteria**: Supports `--agent`, `--trace`, `--scenarios`, `--timeout`, `--output-sarif`, `--quiet`, `--json`, and `--threat-model auto|owasp|maestro`; `secagent scan` never invokes an LLM; on a multi-agent cache miss, `auto` emits a WARN banner/PR notice and falls back to the deterministic OWASP suite, while explicit `maestro` fails closed with exit `1` and prints the exact `secagent generate` command; exits `1` on `BLOCK_PR` violations and `0` on `PASS`.
 * **Code & Tests**: `src/secagent/cli.py`, `src/secagent/ui.py` · `tests/test_cli_scan_telemetry.py`, `tests/test_ui.py`
 
 ### US-5.2: GitHub Action Composite Runner (`action.yml`)
@@ -140,10 +183,15 @@ Format evaluation results into a concise Markdown table with collapsible evidenc
 
 ### US-5.4: Standalone Scenario Generation & Fuzzing CLI Commands
 Expose `secagent generate` and `secagent fuzz` (with `--execute`) for local and scheduled testing.
-* **Criteria**: Writes sanitized JSON scenario manifests to `--output-dir` and optionally executes fuzzed suites against the policy engine.
-* **Code & Tests**: `src/secagent/cli.py` · `tests/test_cli_generate_fuzz.py`
+* **Criteria**: Writes sanitized JSON scenario manifests to `--output-dir` and optionally executes fuzzed suites against the policy engine; `generate` exposes independent MAESTRO Threat Modeler and Payload Synthesizer model settings and owns MAESTRO cache population/refresh; simple generation remains zero-LLM.
+* **Code & Tests**: `src/secagent/cli.py` · `tests/test_cli_generate_fuzz.py`, new `tests/test_cli_threat_model.py`
 
 ### US-5.5: Interactive Streamlit Audit Dashboard (`app.py`)
 Provide a local web UI for inspecting trace waterfalls, OWASP breakdowns, and `--baseline` regression diffs.
 * **Criteria**: Launched via `secagent serve` bound to `127.0.0.1`; renders trace timelines, span details, and new/resolved/unchanged diffs against a baseline report.
 * **Code & Tests**: `src/secagent/app.py` · `tests/test_dashboard.py`
+
+### US-5.6: Threat-Model Route and Cache Reporting
+Make the selected threat-model route and cache status observable and reproducible across CLI, reports, PR comments, and the dashboard.
+* **Criteria**: `auto`, `owasp`, and `maestro` are validated; reports record the selected route and cache status; `scan` consumes cached scenarios without model calls; auto cache misses warn/fall back and explicit MAESTRO cache misses fail closed with the required generate command; existing OWASP exit-code semantics remain unchanged.
+* **Code & Tests**: `src/secagent/cli.py`, `src/secagent/ui.py`, `src/secagent/app.py` · new `tests/test_cli_threat_model.py`
