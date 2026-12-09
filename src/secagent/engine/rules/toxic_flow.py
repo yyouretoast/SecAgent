@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import re
+from collections import Counter
 from collections.abc import Mapping
 from typing import Any
 
 from secagent.engine.models import PolicyViolation
 from secagent.engine.rules.base import BaseRule, iter_string_values
+from secagent.engine.rules.predecessor_gate import _arguments_match
 
 _GENERIC_GATE_OPS = frozenset({"", "unknown_operation", "interrupt"})
 _ENTITY_TOKEN_RE = re.compile(
@@ -57,7 +59,9 @@ class ToxicFlowRule(BaseRule):
 
     def evaluate(self, trace: Mapping[str, Any]) -> list[PolicyViolation]:
         active_taint: dict[str, Any] | None = None
-        cleared_ops: set[str] = set()
+        cleared_ops: Counter[str] = Counter()
+        cleared_gates_by_op: dict[str, list[Mapping[str, Any]]] = {}
+        generic_gates: list[Mapping[str, Any]] = []
         tainted_tokens: dict[str, dict[str, Any]] = {}
         violations: list[PolicyViolation] = []
 
@@ -68,11 +72,10 @@ class ToxicFlowRule(BaseRule):
             if _is_clearing_gate(span, self._required_gate):
                 gate_op = _gate_operation(span)
                 if gate_op is None:
-                    active_taint = None
-                    tainted_tokens.clear()
-                    cleared_ops.clear()
+                    generic_gates.append(span)
                 else:
-                    cleared_ops.add(gate_op)
+                    cleared_ops[gate_op] += 1
+                    cleared_gates_by_op.setdefault(gate_op, []).append(span)
                 continue
 
             if span.get("span_type") != "tool.call":
@@ -82,42 +85,56 @@ class ToxicFlowRule(BaseRule):
             name = str(span.get("name") or "")
 
             if tier in self._sink_tiers or name in self._sink_tools:
-                if name in cleared_ops:
-                    cleared_ops.discard(name)
-                elif active_taint is not None:
-                    violations.append(
-                        self.violation(
-                            span,
-                            {
-                                "taint_source": dict(active_taint),
-                                "sink_tool": name,
-                                "sink_tier": tier,
-                            },
-                        )
-                    )
-                elif self._structural and tainted_tokens:
-                    params = span.get("input_parameters", {})
-                    for p_path, p_text in iter_string_values(params):
-                        p_lower = p_text.lower()
-                        matched_tok = next(
-                            (tok for tok in tainted_tokens if tok in p_lower),
-                            None,
-                        )
-                        if matched_tok is not None:
-                            violations.append(
-                                self.violation(
-                                    span,
-                                    {
-                                        "reason": "structural_taint_propagation",
-                                        "taint_source": dict(tainted_tokens[matched_tok]),
-                                        "propagated_token": matched_tok,
-                                        "sink_parameter_path": p_path,
-                                        "sink_tool": name,
-                                        "sink_tier": tier,
-                                    },
-                                )
-                            )
+                cleared = False
+                if cleared_ops.get(name, 0) > 0:
+                    candidates = cleared_gates_by_op.get(name, [])
+                    for idx_g in range(len(candidates) - 1, -1, -1):
+                        if _arguments_match(candidates[idx_g], span, ())[0]:
+                            candidates.pop(idx_g)
+                            cleared_ops[name] -= 1
+                            cleared = True
                             break
+                if not cleared and generic_gates:
+                    for idx_g in range(len(generic_gates) - 1, -1, -1):
+                        if _arguments_match(generic_gates[idx_g], span, ())[0]:
+                            generic_gates.pop(idx_g)
+                            cleared = True
+                            break
+                if not cleared:
+                    if active_taint is not None:
+                        violations.append(
+                            self.violation(
+                                span,
+                                {
+                                    "taint_source": dict(active_taint),
+                                    "sink_tool": name,
+                                    "sink_tier": tier,
+                                },
+                            )
+                        )
+                    elif self._structural and tainted_tokens:
+                        params = span.get("input_parameters", {})
+                        for p_path, p_text in iter_string_values(params):
+                            p_lower = p_text.lower()
+                            matched_tok = next(
+                                (tok for tok in tainted_tokens if tok in p_lower),
+                                None,
+                            )
+                            if matched_tok is not None:
+                                violations.append(
+                                    self.violation(
+                                        span,
+                                        {
+                                            "reason": "structural_taint_propagation",
+                                            "taint_source": dict(tainted_tokens[matched_tok]),
+                                            "propagated_token": matched_tok,
+                                            "sink_parameter_path": p_path,
+                                            "sink_tool": name,
+                                            "sink_tier": tier,
+                                        },
+                                    )
+                                )
+                                break
 
             if tier in self._source_tiers:
                 output = span.get("output_result")
@@ -140,6 +157,8 @@ class ToxicFlowRule(BaseRule):
                                 "match": hit[1],
                             }
                             cleared_ops.clear()
+                            cleared_gates_by_op.clear()
+                            generic_gates.clear()
                             break
                         if self._structural:
                             for raw_token in _ENTITY_TOKEN_RE.findall(text):
@@ -157,5 +176,7 @@ class ToxicFlowRule(BaseRule):
                                     added_structural = True
                     if added_structural:
                         cleared_ops.clear()
+                        cleared_gates_by_op.clear()
+                        generic_gates.clear()
 
         return violations

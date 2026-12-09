@@ -68,6 +68,9 @@ def test_action_yml_contract_and_injection_safety():
     assert "try {" in comment_step["with"]["script"]
     assert "core.warning" in comment_step["with"]["script"]
     assert 'if [ -n "$INPUT_AGENT_ENTRYPOINT" ]' in scan_step["run"]
+    assert 'if [ -n "$INPUT_OUTPUT_SARIF" ] && [ -f "$INPUT_OUTPUT_SARIF" ]' in scan_step["run"]
+    assert "PP_SEP=" in scan_step["run"]
+    assert "ERROR" in action["outputs"]["status"]["description"]
 
 
 def test_ci_workflow_uses_composite_action():

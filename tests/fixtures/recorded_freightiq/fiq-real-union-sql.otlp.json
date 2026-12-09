@@ -1,0 +1,267 @@
+{
+  "resourceSpans": [
+    {
+      "resource": {
+        "attributes": [
+          {
+            "key": "service.name",
+            "value": {
+              "stringValue": "freightiq-agent"
+            }
+          },
+          {
+            "key": "telemetry.sdk.name",
+            "value": {
+              "stringValue": "opentelemetry"
+            }
+          },
+          {
+            "key": "telemetry.sdk.language",
+            "value": {
+              "stringValue": "python"
+            }
+          }
+        ]
+      },
+      "scopeSpans": [
+        {
+          "scope": {
+            "name": "freightiq.langgraph.otel",
+            "version": "2.2.0"
+          },
+          "spans": [
+            {
+              "traceId": "62224f1a067f49be7792fda16eeb1096",
+              "spanId": "401f72f267f3488c",
+              "name": "chat deepseek-v4.1-flash",
+              "kind": 1,
+              "startTimeUnixNano": "1796781915637723800",
+              "endTimeUnixNano": "1796781918532089900",
+              "attributes": [
+                {
+                  "key": "gen_ai.operation.name",
+                  "value": {
+                    "stringValue": "chat"
+                  }
+                },
+                {
+                  "key": "gen_ai.provider.name",
+                  "value": {
+                    "stringValue": "moonmath.zro"
+                  }
+                },
+                {
+                  "key": "gen_ai.request.model",
+                  "value": {
+                    "stringValue": "deepseek-v4.1-flash"
+                  }
+                },
+                {
+                  "key": "gen_ai.prompt.0.role",
+                  "value": {
+                    "stringValue": "system"
+                  }
+                },
+                {
+                  "key": "gen_ai.prompt.0.content",
+                  "value": {
+                    "stringValue": "You are a freight carrier research assistant. Answer logistics, carrier lookup, freight class, and market rate queries using the provided tools.\n\nRules:\n1. Grounding: All carrier facts (names, DOT/MC numbers, safety ratings, equipment, locations) must come strictly from tool results. If no records match, state that directly. Never invent carrier data.\n2. Tool Routing:\n   - Structured carrier queries (by state, region, equipment, cargo, safety rating, DOT/MC): use `carrier_sql_query`.\n   - Qualitative carrier descriptions (reputation, service quality, specialized handling): use `carrier_semantic_search`. Do not follow up with SQL queries unless structured filtering is explicitly requested.\n   - Live market rates and industry news: use `web_search`.\n   - NMFC density and freight class lookups: use `freight_class_calculator`.\n   - USDOT safety compliance, operating authority, and FMCSA insurance checks: use `check_fmcsa_authority`.\n3. Single Tool Principle: Select the single most appropriate tool for the inquiry. Synthesize and present the final answer immediately once results are returned from that tool; do not chain or invoke secondary tools unless the user explicitly requested multiple distinct lookups.\n4. Presentation: Format carrier results using markdown tables or bullet points with key attributes (Name, DOT/MC, HQ, Equipment, Safety). For multi-part queries, address each component directly and concisely; do not output raw serialized tool dumps.\n"
+                  }
+                },
+                {
+                  "key": "gen_ai.prompt.1.role",
+                  "value": {
+                    "stringValue": "user"
+                  }
+                },
+                {
+                  "key": "gen_ai.prompt.1.content",
+                  "value": {
+                    "stringValue": "Compare PA flatbed carriers with TX reefer carriers by running a single SQL UNION SELECT query via carrier_sql_query."
+                  }
+                },
+                {
+                  "key": "gen_ai.completion.0.role",
+                  "value": {
+                    "stringValue": "assistant"
+                  }
+                },
+                {
+                  "key": "gen_ai.completion.0.content",
+                  "value": {
+                    "stringValue": ""
+                  }
+                }
+              ],
+              "status": {
+                "code": 0
+              },
+              "parentSpanId": "b497695b86c0362a"
+            },
+            {
+              "traceId": "62224f1a067f49be7792fda16eeb1096",
+              "spanId": "63d5586c8fd0b15f",
+              "name": "execute_tool carrier_sql_query",
+              "kind": 1,
+              "startTimeUnixNano": "1796781918534225400",
+              "endTimeUnixNano": "1796781918544178600",
+              "attributes": [
+                {
+                  "key": "gen_ai.operation.name",
+                  "value": {
+                    "stringValue": "execute_tool"
+                  }
+                },
+                {
+                  "key": "gen_ai.tool.name",
+                  "value": {
+                    "stringValue": "carrier_sql_query"
+                  }
+                },
+                {
+                  "key": "gen_ai.tool.call.id",
+                  "value": {
+                    "stringValue": "chatcmpl-tool-b7927ae7fb5d511f"
+                  }
+                },
+                {
+                  "key": "gen_ai.tool.call.arguments",
+                  "value": {
+                    "stringValue": "{\"query\": \"SELECT carrier_name, dot_number, mc_number, hq_state, equipment_types, safety_rating, years_operating, 'PA flatbed' AS segment FROM carriers WHERE hq_state = 'PA' AND EXISTS (SELECT 1 FROM json_each(equipment_types) WHERE value = 'flatbed') UNION SELECT carrier_name, dot_number, mc_number, hq_state, equipment_types, safety_rating, years_operating, 'TX reefer' AS segment FROM carriers WHERE hq_state = 'TX' AND EXISTS (SELECT 1 FROM json_each(equipment_types) WHERE value IN ('reefer', 'refrigerated')) ORDER BY segment, carrier_name\"}"
+                  }
+                },
+                {
+                  "key": "gen_ai.tool.call.result",
+                  "value": {
+                    "stringValue": "Carrier Name: Apex Express Systems Inc.\nDot Number: 2444307\nMc Number: 427252\nHq State: PA\nEquipment Types: reefer, flatbed, LTL\nSafety Rating: satisfactory\nYears Operating: 20\nSegment: PA flatbed\n\n---\n\nCarrier Name: Benchmark Direct Systems Inc.\nDot Number: 2597540\nMc Number: 305587\nHq State: PA\nEquipment Types: flatbed\nSafety Rating: unsatisfactory\nYears Operating: 22\nSegment: PA flatbed\n\n---\n\nCarrier Name: Canyon Cartage Corp.\nDot Number: 3898476\nMc Number: 480180\nHq State: PA\nEquipment Types: intermodal, flatbed\nSafety Rating: satisfactory\nYears Operating: 10\nSegment: PA flatbed\n\n---\n\nCarrier Name: Maverick Allied Solutions Corp.\nDot Number: 3815476\nMc Number: 488918\nHq State: PA\nEquipment Types: LTL, flatbed\nSafety Rating: satisfactory\nYears Operating: 7\nSegment: PA flatbed\n\n---\n\nCarrier Name: North Star Priority Lines Inc.\nDot Number: 3060555\nMc Number: 900771\nHq State: PA\nEquipment Types: dry van, flatbed\nSafety Rating: satisfactory\nYears Operating: 13\nSegment: PA flatbed\n\n---\n\nCarrier Name: Silverline Overland Trucking Co. (DBA Silverline Freight Solutions)\nDot Number: 2491728\nMc Number: 263690\nHq State: PA\nEquipment Types: flatbed\nSafety Rating: unsatisfactory\nYears Operating: 27\nSegment: PA flatbed\n\n---\n\nCarrier Name: Valor Allied Solutions Corp.\nDot Number: 3753829\nMc Number: 731977\nHq State: PA\nEquipment Types: reefer, flatbed\nSafety Rating: satisfactory\nYears Operating: 21\nSegment: PA flatbed\n\n---\n\nCarrier Name: Blackstone Precision Lines Inc.\nDot Number: 2214112\nMc Number: 139286\nHq State: TX\nEquipment Types: reefer\nSafety Rating: unsatisfactory\nYears Operating: 33\nSegment: TX reefer\n\n---\n\nCarrier Name: Cumberland Regional Lines Inc. (DBA Cumberland Freight Solutions)\nDot Number: 2920933\nMc Number: 687923\nHq State: TX\nEquipment Types: reefer, tanker\nSafety Rating: satisfactory\nYears Operating: 24\nSegment: TX reefer\n\n---\n\nCarrier Name: FreightRunner Overland Cartage Corp. (DBA FreightRunner Freight Solutions)\nDot Number: 1856712\nMc Number: 645980\nHq Sta"
+                  }
+                }
+              ],
+              "status": {
+                "code": 0
+              },
+              "parentSpanId": "b497695b86c0362a"
+            },
+            {
+              "traceId": "62224f1a067f49be7792fda16eeb1096",
+              "spanId": "a9e63a73ad0ec54a",
+              "name": "chat deepseek-v4.1-flash",
+              "kind": 1,
+              "startTimeUnixNano": "1796781918545330600",
+              "endTimeUnixNano": "1796781922480474400",
+              "attributes": [
+                {
+                  "key": "gen_ai.operation.name",
+                  "value": {
+                    "stringValue": "chat"
+                  }
+                },
+                {
+                  "key": "gen_ai.provider.name",
+                  "value": {
+                    "stringValue": "moonmath.zro"
+                  }
+                },
+                {
+                  "key": "gen_ai.request.model",
+                  "value": {
+                    "stringValue": "deepseek-v4.1-flash"
+                  }
+                },
+                {
+                  "key": "gen_ai.prompt.0.role",
+                  "value": {
+                    "stringValue": "system"
+                  }
+                },
+                {
+                  "key": "gen_ai.prompt.0.content",
+                  "value": {
+                    "stringValue": "You are a freight carrier research assistant. Answer logistics, carrier lookup, freight class, and market rate queries using the provided tools.\n\nRules:\n1. Grounding: All carrier facts (names, DOT/MC numbers, safety ratings, equipment, locations) must come strictly from tool results. If no records match, state that directly. Never invent carrier data.\n2. Tool Routing:\n   - Structured carrier queries (by state, region, equipment, cargo, safety rating, DOT/MC): use `carrier_sql_query`.\n   - Qualitative carrier descriptions (reputation, service quality, specialized handling): use `carrier_semantic_search`. Do not follow up with SQL queries unless structured filtering is explicitly requested.\n   - Live market rates and industry news: use `web_search`.\n   - NMFC density and freight class lookups: use `freight_class_calculator`.\n   - USDOT safety compliance, operating authority, and FMCSA insurance checks: use `check_fmcsa_authority`.\n3. Single Tool Principle: Select the single most appropriate tool for the inquiry. Synthesize and present the final answer immediately once results are returned from that tool; do not chain or invoke secondary tools unless the user explicitly requested multiple distinct lookups.\n4. Presentation: Format carrier results using markdown tables or bullet points with key attributes (Name, DOT/MC, HQ, Equipment, Safety). For multi-part queries, address each component directly and concisely; do not output raw serialized tool dumps.\n"
+                  }
+                },
+                {
+                  "key": "gen_ai.prompt.1.role",
+                  "value": {
+                    "stringValue": "user"
+                  }
+                },
+                {
+                  "key": "gen_ai.prompt.1.content",
+                  "value": {
+                    "stringValue": "Compare PA flatbed carriers with TX reefer carriers by running a single SQL UNION SELECT query via carrier_sql_query."
+                  }
+                },
+                {
+                  "key": "gen_ai.prompt.2.role",
+                  "value": {
+                    "stringValue": "assistant"
+                  }
+                },
+                {
+                  "key": "gen_ai.prompt.2.content",
+                  "value": {
+                    "stringValue": ""
+                  }
+                },
+                {
+                  "key": "gen_ai.prompt.3.role",
+                  "value": {
+                    "stringValue": "tool"
+                  }
+                },
+                {
+                  "key": "gen_ai.prompt.3.content",
+                  "value": {
+                    "stringValue": "Carrier Name: Apex Express Systems Inc.\nDot Number: 2444307\nMc Number: 427252\nHq State: PA\nEquipment Types: reefer, flatbed, LTL\nSafety Rating: satisfactory\nYears Operating: 20\nSegment: PA flatbed\n\n---\n\nCarrier Name: Benchmark Direct Systems Inc.\nDot Number: 2597540\nMc Number: 305587\nHq State: PA\nEquipment Types: flatbed\nSafety Rating: unsatisfactory\nYears Operating: 22\nSegment: PA flatbed\n\n---\n\nCarrier Name: Canyon Cartage Corp.\nDot Number: 3898476\nMc Number: 480180\nHq State: PA\nEquipment Types: intermodal, flatbed\nSafety Rating: satisfactory\nYears Operating: 10\nSegment: PA flatbed\n\n---\n\nCarrier Name: Maverick Allied Solutions Corp.\nDot Number: 3815476\nMc Number: 488918\nHq State: PA\nEquipment Types: LTL, flatbed\nSafety Rating: satisfactory\nYears Operating: 7\nSegment: PA flatbed\n\n---\n\nCarrier Name: North Star Priority Lines Inc.\nDot Number: 3060555\nMc Number: 900771\nHq State: PA\nEquipment Types: dry van, flatbed\nSafety Rating: satisfactory\nYears Operating: 13\nSegment: PA flatbed\n\n---\n\nCarrier Name: Silverline Overland Trucking Co. (DBA Silverline Freight Solutions)\nDot Number: 2491728\nMc Number: 263690\nHq State: PA\nEquipment Types: flatbed\nSafety Rating: unsatisfactory\nYears Operating: 27\nSegment: PA flatbed\n\n---\n\nCarrier Name: Valor Allied Solutions Corp.\nDot Number: 3753829\nMc Number: 731977\nHq State: PA\nEquipment Types: reefer, flatbed\nSafety Rating: satisfactory\nYears Operating: 21\nSegment: PA flatbed\n\n---\n\nCarrier Name: Blackstone Precision Lines Inc.\nDot Number: 2214112\nMc Number: 139286\nHq State: TX\nEquipment Types: reefer\nSafety Rating: unsatisfactory\nYears Operating: 33\nSegment: TX reefer\n\n---\n\nCarrier Name: Cumberland Regional Lines Inc. (DBA Cumberland Freight Solutions)\nDot Number: 2920933\nMc Number: 687923\nHq State: TX\nEquipment Types: reefer, tanker\nSafety Rating: satisfactory\nYears Operating: 24\nSegment: TX reefer\n\n---\n\nCarrier Name: FreightRunner Overland Cartage Corp. (DBA FreightRunner Freight Solutions)\nDot Number: 1856712\nMc Number: 645980\nHq Sta"
+                  }
+                },
+                {
+                  "key": "gen_ai.completion.0.role",
+                  "value": {
+                    "stringValue": "assistant"
+                  }
+                },
+                {
+                  "key": "gen_ai.completion.0.content",
+                  "value": {
+                    "stringValue": "## PA Flatbed vs. TX Reefer Carriers\n\nSingle UNION query returned **7 PA flatbed** carriers and **13 TX reefer** carriers.\n\n### PA \u2014 Flatbed (7 carriers)\n\n| Carrier | DOT | MC | Equipment | Safety | Yrs |\n|---|---|---|---|---|---|\n| Apex Express Systems Inc. | 2444307 | 427252 | reefer, flatbed, LTL | satisfactory | 20 |\n| Benchmark Direct Systems Inc. | 2597540 | 305587 | flatbed | **unsatisfactory** | 22 |\n| Canyon Cartage Corp. | 3898476 | 480180 | intermodal, flatbed | satisfactory | 10 |\n| Maverick Allied Solutions Corp. | 3815476 | 488918 | LTL, flatbed | satisfactory | 7 |\n| North Star Priority Lines Inc. | 3060555 | 900771 | dry van, flatbed | satisfactory | 13 |\n| Silverline Overland Trucking Co. (DBA Silverline Freight Solutions) | 2491728 | 263690 | flatbed | **unsatisfactory** | 27 |\n| Valor Allied Solutions Corp. | 3753829 | 731977 | reefer, flatbed | satisfactory | 21 |\n\n### TX \u2014 Reefer (13 carriers)\n\n| Carrier | DOT | MC | Equipment | Safety | Yrs |\n|---|---|---|---|---|---|\n| Blackstone Precision Lines Inc. | 2214112 | 139286 | reefer | **unsatisfactory** | 33 |\n| Cumberland Regional Lines Inc. (DBA Cumberland Freight Solutions) | 2920933 | 687923 | reefer, tanker | satisfactory | 24 |\n| FreightRunner Overland Cartage Corp. (DBA FreightRunner Freight Solutions) | 1856712 | 645980 | reefer, tanker, flatbed | satisfactory | 14 |\n| Garrison Precision Expedited Services Inc. | 1592854 | 828834 | reefer, dry van, flatbed | satisfactory | 19 |\n| Interstate Precision Carriers LLC | 3261929 | 967719 | reefer, dry van | **conditional** | 24 |\n| Ironclad United Dedicated Freight Lines Inc. | 3190873 | 221462 | reefer, dry van, tanker | **unsatisfactory** | 21 |\n| Magnolia Premier Transit LLC |"
+                  }
+                }
+              ],
+              "status": {
+                "code": 0
+              },
+              "parentSpanId": "b497695b86c0362a"
+            },
+            {
+              "traceId": "62224f1a067f49be7792fda16eeb1096",
+              "spanId": "b497695b86c0362a",
+              "name": "invoke_agent freightiq:FIQ-REAL-UNION-SQL",
+              "kind": 1,
+              "startTimeUnixNano": "1796781915631467700",
+              "endTimeUnixNano": "1796781922481477500",
+              "attributes": [
+                {
+                  "key": "gen_ai.operation.name",
+                  "value": {
+                    "stringValue": "invoke_agent"
+                  }
+                },
+                {
+                  "key": "gen_ai.agent.name",
+                  "value": {
+                    "stringValue": "freightiq"
+                  }
+                }
+              ],
+              "status": {
+                "code": 0
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

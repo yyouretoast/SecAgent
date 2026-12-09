@@ -6,10 +6,12 @@ from typing import Any
 
 import jsonschema
 import pytest
-from langchain_core.callbacks import BaseCallbackHandler
-from langchain_core.messages import AIMessage
-from langgraph.graph import END, START, StateGraph
-from langgraph.prebuilt import ToolNode
+
+pytest.importorskip("langgraph")
+from langchain_core.callbacks import BaseCallbackHandler  # noqa: E402
+from langchain_core.messages import AIMessage  # noqa: E402
+from langgraph.graph import END, START, StateGraph  # noqa: E402
+from langgraph.prebuilt import ToolNode  # noqa: E402
 
 from secagent.agent.state import AgentState
 from secagent.harness import (

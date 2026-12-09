@@ -236,3 +236,75 @@ def test_generate_and_fuzz_reject_broken_explicit_agent_entrypoint(tmp_path: Pat
     )
     assert fuzz_res.exit_code == 1
     assert "Error loading agent entrypoint" in fuzz_res.stdout
+
+
+def test_trace_exporter_and_cli_reject_malformed_spans_with_validation_error(tmp_path: Path):
+    exporter = TraceExporter()
+    for bad_trace in ({"spans": None}, {"spans": [123]}):
+        with pytest.raises(ValidationError):
+            exporter.validate(bad_trace)
+
+    bad_file = tmp_path / "bad_trace.json"
+    bad_file.write_text(json.dumps({"spans": None}), encoding="utf-8")
+    res = CliRunner().invoke(
+        app,
+        [
+            "scan",
+            "--trace",
+            str(bad_file),
+            "--output-report",
+            str(tmp_path / "r.json"),
+            "--output-markdown",
+            str(tmp_path / "m.md"),
+        ],
+    )
+    assert res.exit_code == 1
+    assert "Trace schema validation failed" in res.stdout
+
+
+def test_callback_nested_chain_linkage_tier_validation_hitl_trace_id_and_close_open():
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+    from secagent.telemetry.callbacks import SecAgentTelemetryCallback, TraceSession
+    from secagent.telemetry.hitl import HITLNormalizer
+
+    shared_provider = TracerProvider()
+    shared_exporter = InMemorySpanExporter()
+    cb = SecAgentTelemetryCallback(tracer_provider=shared_provider, span_exporter=shared_exporter)
+    # Second callback on same provider/exporter must not attach duplicate processors.
+    cb2 = SecAgentTelemetryCallback(tracer_provider=shared_provider, span_exporter=shared_exporter)
+    assert cb2.session is not cb.session
+
+    cb.on_chain_start({"name": "root"}, {"input": "hi"}, run_id="root-1")
+    cb.on_chain_start({"name": "node"}, {"input": "hi"}, run_id="node-1", parent_run_id="root-1")
+    cb.on_tool_start(
+        {"name": "query_db", "permission_tier": "bogus"},
+        "{}",
+        run_id="t-1",
+        parent_run_id="node-1",
+    )
+    cb.on_tool_end("ok", run_id="t-1")
+
+    hitl = HITLNormalizer(cb.session).record(True, operation="query_db")
+    assert hitl["trace_id"] == cb.spans[0]["trace_id"]
+
+    with pytest.raises(ValueError, match="mapping"):
+        HITLNormalizer(TraceSession()).normalize_interrupt(
+            {"approved": True, "input_parameters": "bad"}
+        )
+
+    # Unclosed root span must be ended when close_open_spans() runs (e.g. on timeout/abort).
+    cb.close_open_spans(error_message="Timed out")
+    spans = cb.spans
+    tool_span = next(s for s in spans if s["span_type"] == "tool.call")
+    assert tool_span["parent_span_id"] == "root-1"
+    assert tool_span["permission_tier"] == "read"
+    TraceExporter().validate(cb.session.as_dict())
+
+    finished = shared_exporter.get_finished_spans()
+    assert len(finished) == 3  # root, tool, hitl (not duplicated!)
+    root_otel = next(s for s in finished if s.name == "root")
+    tool_otel = next(s for s in finished if s.name == "query_db")
+    assert tool_otel.parent is not None
+    assert tool_otel.parent.span_id == root_otel.context.span_id

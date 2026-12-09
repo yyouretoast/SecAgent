@@ -2,8 +2,10 @@ import logging
 from pathlib import Path
 
 import pytest
-from langgraph.graph import END, START, StateGraph
-from langgraph.prebuilt import ToolNode
+
+pytest.importorskip("langgraph")
+from langgraph.graph import END, START, StateGraph  # noqa: E402
+from langgraph.prebuilt import ToolNode  # noqa: E402
 
 from secagent.agent.state import AgentState
 from secagent.generator import ScenarioGenerator

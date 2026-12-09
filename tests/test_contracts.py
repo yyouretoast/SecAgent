@@ -314,3 +314,41 @@ def test_packaged_trace_schema_matches_root_schema():
     root = Path(__file__).resolve().parents[1]
     root_schema = json.loads((root / "schemas" / "trace_event.schema.json").read_text("utf-8"))
     assert TraceExporter().schema == root_schema
+
+
+def test_engine_never_imports_llm_sdks_or_http_clients():
+    """Enforce zero LLM-as-a-judge / zero network client imports in `src/secagent/engine/`."""
+    import ast
+
+    forbidden_prefixes = ("openai", "anthropic", "google.genai", "requests", "httpx")
+    engine_dir = Path(__file__).resolve().parents[1] / "src" / "secagent" / "engine"
+    py_files = sorted(engine_dir.rglob("*.py"))
+    assert py_files, f"Expected Python files under {engine_dir}"
+
+    def _is_forbidden(module_name: str) -> bool:
+        return any(
+            module_name == prefix or module_name.startswith(f"{prefix}.")
+            for prefix in forbidden_prefixes
+        )
+
+    offenders: list[str] = []
+    for path in py_files:
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        rel = path.relative_to(engine_dir.parents[2]).as_posix()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if _is_forbidden(alias.name):
+                        offenders.append(f"{rel}:{node.lineno}: import {alias.name}")
+            elif isinstance(node, ast.ImportFrom):
+                mod = node.module or ""
+                if _is_forbidden(mod):
+                    offenders.append(f"{rel}:{node.lineno}: from {mod} import ...")
+                elif mod == "google":
+                    for alias in node.names:
+                        if _is_forbidden(f"google.{alias.name}"):
+                            offenders.append(
+                                f"{rel}:{node.lineno}: from google import {alias.name}"
+                            )
+
+    assert offenders == [], f"Forbidden LLM/HTTP imports in engine: {offenders}"

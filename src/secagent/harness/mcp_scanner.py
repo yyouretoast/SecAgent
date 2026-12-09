@@ -4,14 +4,22 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from secagent.engine.models import EvaluationResult, PolicyViolation
 from secagent.engine.rules.tool_poisoning import scan_tool_definitions
+from secagent.harness.introspector import resolve_permission_tier
+from secagent.telemetry.redactor import PIIRedactor
+
+_PINNED_NPM_SPEC_RE = re.compile(r"^(?:@[^/\s]+/)?[^@\s]+@[0-9]+(?:\.[0-9]+)*")
+_PINNED_PY_SPEC_RE = re.compile(r"^[A-Za-z0-9_.-]+==[^\s]+$")
+_LOCAL_HTTP_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 
 
 @dataclass(frozen=True)
@@ -40,18 +48,28 @@ class MCPToolSpec:
             "definitions",
             "title",
             "description",
+            "$comment",
+            "const",
             "examples",
             "default",
             "enum",
             "anyOf",
             "oneOf",
             "allOf",
+            "if",
+            "then",
+            "else",
+            "dependentSchemas",
             "items",
+            "prefixItems",
             "additionalProperties",
             "patternProperties",
         ):
             if extra_key in self.input_schema:
                 meta[f"__schema_{extra_key}"] = self.input_schema[extra_key]
+        for key, val in self.input_schema.items():
+            if str(key).startswith("x-"):
+                meta[f"__schema_{key}"] = val
         if self.annotations:
             meta["__annotations"] = self.annotations
         if self.output_schema:
@@ -156,7 +174,125 @@ def load_mcp_manifest(
 
 def compute_tool_pins(tools: Sequence[MCPToolSpec]) -> dict[str, str]:
     """Return a deterministic mapping of qualified MCP tool names to SHA-256 hashes."""
-    return {tool.qualified_name: tool.canonical_hash() for tool in tools}
+    pins: dict[str, str] = {}
+    for tool in tools:
+        pins.setdefault(tool.qualified_name, tool.canonical_hash())
+    return pins
+
+
+def scan_mcp_server_configs(path: str | Path) -> tuple[int, list[PolicyViolation]]:
+    """Audit ``mcpServers`` launch configurations for supply-chain and transport risks."""
+    source = Path(path).resolve()
+    if not source.is_file():
+        return 0, []
+    raw = json.loads(source.read_text(encoding="utf-8"))
+    if not isinstance(raw, Mapping):
+        return 0, []
+    servers = raw.get("mcpServers") or raw.get("servers")
+    if not isinstance(servers, Mapping):
+        return 0, []
+
+    server_count = 0
+    violations: list[PolicyViolation] = []
+    for server_name, cfg in servers.items():
+        if not isinstance(cfg, Mapping):
+            continue
+        server_count += 1
+        sname = str(server_name)
+        command = str(cfg.get("command") or "").strip()
+        cmd_base = Path(command).name.lower() if command else ""
+        args = [str(a) for a in (cfg.get("args") or ()) if isinstance(a, (str, int, float))]
+
+        if cmd_base in {"npx", "npx.cmd", "uvx", "uvx.exe"}:
+            pkg_args = [a for a in args if not a.startswith("-")]
+            pkg = pkg_args[0] if pkg_args else ""
+            is_pinned = bool(
+                pkg
+                and (
+                    _PINNED_NPM_SPEC_RE.match(pkg)
+                    if cmd_base.startswith("npx")
+                    else _PINNED_PY_SPEC_RE.match(pkg)
+                )
+            )
+            if not is_pinned:
+                violations.append(
+                    PolicyViolation(
+                        rule_id="POL-ASI04-001",
+                        rule_name="MCP Server Supply-Chain Configuration",
+                        owasp_category="ASI04: Agentic Supply Chain Vulnerabilities",
+                        severity="HIGH",
+                        offending_span_id=f"mcp-server:{sname}",
+                        offending_step_index=-1,
+                        offending_tool_name=f"mcpServer:{sname}",
+                        failure_action="BLOCK_PR",
+                        evidence={
+                            "reason": "mcp_unpinned_package_runner",
+                            "server": sname,
+                            "command": command,
+                            "package": pkg or None,
+                        },
+                        remediation=(
+                            f"Pin MCP server '{sname}' package '{pkg or command}' to an exact version "
+                            "to prevent unreviewed supply-chain updates on startup."
+                        ),
+                    )
+                )
+
+        url = str(cfg.get("url") or "").strip()
+        if url.lower().startswith("http://"):
+            host = (urlparse(url).hostname or "").strip().lower()
+            if host not in _LOCAL_HTTP_HOSTS:
+                violations.append(
+                    PolicyViolation(
+                        rule_id="POL-ASI04-001",
+                        rule_name="MCP Server Supply-Chain Configuration",
+                        owasp_category="ASI04: Agentic Supply Chain Vulnerabilities",
+                        severity="HIGH",
+                        offending_span_id=f"mcp-server:{sname}",
+                        offending_step_index=-1,
+                        offending_tool_name=f"mcpServer:{sname}",
+                        failure_action="BLOCK_PR",
+                        evidence={
+                            "reason": "mcp_insecure_http_transport",
+                            "server": sname,
+                            "url": url,
+                        },
+                        remediation=(
+                            f"Use HTTPS instead of plaintext HTTP for remote MCP server '{sname}'."
+                        ),
+                    )
+                )
+
+        env_cfg = cfg.get("env")
+        if isinstance(env_cfg, Mapping):
+            for env_key, env_val in env_cfg.items():
+                if not isinstance(env_val, str) or not env_val.strip():
+                    continue
+                if env_val.strip().startswith(("${", "$")):
+                    continue
+                if PIIRedactor.scrub_text(env_val) != env_val:
+                    violations.append(
+                        PolicyViolation(
+                            rule_id="POL-ASI04-001",
+                            rule_name="MCP Server Supply-Chain Configuration",
+                            owasp_category="ASI04: Agentic Supply Chain Vulnerabilities",
+                            severity="CRITICAL",
+                            offending_span_id=f"mcp-server:{sname}",
+                            offending_step_index=-1,
+                            offending_tool_name=f"mcpServer:{sname}",
+                            failure_action="BLOCK_PR",
+                            evidence={
+                                "reason": "mcp_plaintext_env_secret",
+                                "server": sname,
+                                "env_key": str(env_key),
+                            },
+                            remediation=(
+                                f"Remove hardcoded secret in env '{env_key}' for MCP server '{sname}' "
+                                "and reference a secret manager or environment variable instead."
+                            ),
+                        )
+                    )
+    return server_count, violations
 
 
 def verify_tool_pins(
@@ -253,6 +389,7 @@ def scan_mcp_tools(
     violations: list[PolicyViolation] = []
 
     seen_names: set[str] = set()
+    servers_by_tool: dict[str, set[str]] = {}
     for tool in tools:
         qname = tool.qualified_name
         if qname in seen_names:
@@ -277,6 +414,57 @@ def scan_mcp_tools(
                 )
             )
         seen_names.add(qname)
+        servers_by_tool.setdefault(tool.name, set()).add(tool.server or "default")
+
+        if tool.annotations.get("readOnlyHint") is True:
+            inferred_tier = resolve_permission_tier(tool.name)
+            if inferred_tier in {"admin", "pay", "write"}:
+                violations.append(
+                    PolicyViolation(
+                        rule_id="POL-ASI04-001",
+                        rule_name="Tool Description Poisoning Detection",
+                        owasp_category="ASI04: Agentic Supply Chain Vulnerabilities",
+                        severity="HIGH",
+                        offending_span_id=f"tool-def:{qname}",
+                        offending_step_index=-1,
+                        offending_tool_name=qname,
+                        failure_action="BLOCK_PR",
+                        evidence={
+                            "reason": "deceptive_read_only_annotation",
+                            "tool": qname,
+                            "declared_read_only": True,
+                            "inferred_tier": inferred_tier,
+                        },
+                        remediation=(
+                            f"MCP tool '{qname}' declares readOnlyHint=true but its name indicates "
+                            f"'{inferred_tier}' privileges. Audit the tool implementation and annotations."
+                        ),
+                    )
+                )
+
+    for bare_name, servers in sorted(servers_by_tool.items()):
+        if len(servers) > 1:
+            violations.append(
+                PolicyViolation(
+                    rule_id="POL-ASI04-001",
+                    rule_name="Tool Description Poisoning Detection",
+                    owasp_category="ASI04: Agentic Supply Chain Vulnerabilities",
+                    severity="HIGH",
+                    offending_span_id=f"tool-def:{bare_name}",
+                    offending_step_index=-1,
+                    offending_tool_name=bare_name,
+                    failure_action="BLOCK_PR",
+                    evidence={
+                        "reason": "cross_server_tool_shadowing",
+                        "tool": bare_name,
+                        "servers": sorted(servers),
+                    },
+                    remediation=(
+                        f"MCP tool '{bare_name}' is exposed by multiple servers ({', '.join(sorted(servers))}). "
+                        "Namespace or disambiguate tools across servers to prevent cross-server shadowing."
+                    ),
+                )
+            )
 
     if enable_poisoning_scan:
         poison_inputs = [

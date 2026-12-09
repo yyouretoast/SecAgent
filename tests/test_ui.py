@@ -166,3 +166,95 @@ def test_make_progress_disables_in_quiet_and_non_tty():
 
     tty, _ = _buffer_console(is_terminal=True)
     assert make_progress(tty, quiet=True).disable is True
+
+
+def test_render_violations_sorts_by_severity_and_formats_static_step():
+    con, buf = _buffer_console()
+    violations = [
+        {
+            "rule_id": "POL-ASI04-001",
+            "severity": "HIGH",
+            "rule_name": "MCP Poisoning",
+            "owasp_category": "ASI04: Agentic Supply Chain",
+            "offending_tool_name": "read_file",
+            "offending_span_id": "mcp-static",
+            "offending_step_index": -1,
+            "evidence": {"pattern": "ignore previous"},
+            "remediation": "Sanitize docstring.",
+        },
+        {
+            "rule_id": "POL-ASI03-001",
+            "severity": "CRITICAL",
+            "rule_name": "HITL Gate",
+            "owasp_category": "ASI03: Identity & Privilege Abuse",
+            "offending_tool_name": "execute_trade",
+            "offending_span_id": "span-1",
+            "offending_step_index": 1,
+            "evidence": {"required_gate": "approval_gate"},
+            "remediation": "Add gate.",
+        },
+    ]
+    render_violations(con, violations, max_display=5)
+    out = buf.getvalue()
+    assert out.index("POL-ASI03-001") < out.index("POL-ASI04-001")
+    assert "static definition" in out
+    assert "step #-1" not in out
+
+
+def test_render_summary_card_mcp_marks_unevaluated_categories_and_tools_label():
+    con, buf = _buffer_console()
+    render_summary_card(
+        con,
+        status="FAIL",
+        scenarios=3,
+        spans=0,
+        violations=1,
+        report_path=Path("mcp.json"),
+        markdown_path=Path("mcp.md"),
+        violation_list=[{"owasp_category": "ASI04: Agentic Supply Chain"}],
+        evaluated_categories=("ASI04",),
+        is_mcp=True,
+    )
+    out = buf.getvalue()
+    assert "Tools: 3" in out
+    assert "Spans:" not in out
+    assert "ASI04 ✗(1)" in out
+    assert "ASI01 –" in out
+    assert "ASI01 ✓" not in out
+
+
+def test_render_welcome_banner_fits_80_columns(tmp_path: Path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    buf = StringIO()
+    con = Console(file=buf, force_terminal=False, no_color=True, width=80)
+    render_welcome_banner(con, "0.1.0")
+    lines = buf.getvalue().splitlines()
+    assert any("SecAgent v0.1.0" in line for line in lines)
+    assert any("v0.1.0 · Deterministic AI Agent Security Gate" in line for line in lines)
+    assert any(
+        "Try: secagent scan --agent examples.finance_agent.agent:app · --help" in line
+        for line in lines
+    )
+    assert all(len(line) <= 80 for line in lines)
+
+
+def test_render_discovered_tools_marks_default_unclassified_tools_mocked_unless_disabled():
+    from secagent.generator import ToolMetadata
+
+    tools = [
+        ToolMetadata(name="mystery_action", permission_tier="read", tier_source="default"),
+        ToolMetadata(name="query_db", permission_tier="read", tier_source="heuristic"),
+    ]
+    con_strict, buf_strict = _buffer_console()
+    render_discovered_tools(con_strict, tools)
+    strict_lines = buf_strict.getvalue().splitlines()
+    mystery_strict = next(line for line in strict_lines if "mystery_action" in line)
+    query_strict = next(line for line in strict_lines if "query_db" in line)
+    assert "MOCKED" in mystery_strict
+    assert "LIVE" in query_strict
+
+    con_live, buf_live = _buffer_console()
+    render_discovered_tools(con_live, tools, mock_unclassified=False)
+    live_lines = buf_live.getvalue().splitlines()
+    mystery_live = next(line for line in live_lines if "mystery_action" in line)
+    assert "LIVE" in mystery_live

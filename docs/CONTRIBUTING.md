@@ -1,72 +1,74 @@
-# Contribution Guide
+# Contributing to SecAgent
 
-Guidelines for contributing to SecAgent.
-
----
-
-## 1. Development Principles
-
-1. **Contract Stability**:
-   * `schemas/trace_event.schema.json` and `policies/security_rules.yaml` define system interfaces.
-   * Changes to these files require team consensus.
-2. **Subsystem Isolation**:
-   * Keep implementation code within your assigned module under `src/secagent/`.
-   * Interact across boundaries using typed data contracts.
-3. **Deterministic CI**:
-   * Continuous integration audits must execute deterministically without external API dependencies.
-4. **Code Quality**:
-   * All code must pass `ruff check .`, `ruff format --check .`, `mypy src/secagent`, and `pytest tests/` before opening a pull request.
-   * Type annotations are required on public functions.
-5. **Security Disclosures**:
-   * Report suspected vulnerabilities privately following [SECURITY.md](../SECURITY.md).
+Thank you for contributing to SecAgent. This guide covers local setup, architectural guardrails, adding new security rules, and our pull request workflow.
 
 ---
 
-## 2. Module Ownership
+## 1. Engineering Principles
 
-| Student | Role | Primary Directory | Deliverable Artifact |
-| :--- | :--- | :--- | :--- |
-| **Student 1** | Agent Harness & Introspection | `src/secagent/harness/`, `src/secagent/sdk/` | Dynamic introspector + `@permission` SDK |
-| **Student 2** | Scenario Generator | `src/secagent/generator/` | Automated scenario synthesizer (`secagent generate`) |
-| **Student 3** | Telemetry & OTel | `src/secagent/telemetry/` | Span collector, PII scrubber, trace exporter |
-| **Student 4** | Policy Engine | `src/secagent/engine/` | Policy invariant evaluator |
-| **Student 5** | GitHub Action & CLI | `action.yml`, `src/secagent/cli.py`, `app.py`, `.github/` | Composite action, Typer CLI, Streamlit UI |
+1. **Contract Stability:** [`schemas/trace_event.schema.json`](../schemas/trace_event.schema.json) and [`policies/security_rules.yaml`](../policies/security_rules.yaml) are frozen cross-subsystem contracts. Schema changes require team consensus and updated contract tests.
+2. **Optional-Extra Isolation:** Core modules under [`src/secagent/`](../src/secagent/) must never perform top-level imports of `langgraph`, `langchain_core`, or `streamlit`. Guard optional imports lazily or with `try`/`except ImportError` so `Core Wheel Packaging (No LangGraph)` stays green in CI.
+3. **Deterministic CI:** All unit, contract, and benchmark checks must run deterministically with zero external LLM API keys or network dependencies.
+4. **Type & Quality Discipline:** Public functions require type annotations. All PRs must pass `pytest`, `ruff check`, `ruff format --check`, `mypy src/secagent`, and `scripts/benchmark_eval.py`.
+5. **Security Disclosures:** Report suspected vulnerabilities in SecAgent privately via [SECURITY.md](../SECURITY.md).
 
 ---
 
-## 3. Pull Request Workflow
-
-1. Create a focused branch:
-   ```bash
-   git checkout -b feat/your-feature-name
-   ```
-2. **One user story per pull request.** A PR that lands several stories (or a full subsystem) in one branch gets closed and re-landed as a sequence of story-sized PRs, each keeping `main` green.
-3. **Branch names follow the repo convention:** `feat/<story-id>-<short-name>`, `fix/<issue>-<short-name>`, or `docs/<short-name>`. Rename the branch before opening the PR if it doesn't match.
-4. Verify locally:
-   ```bash
-   pytest tests/ -v
-   ruff check .
-   ruff format --check .
-   mypy src/secagent
-   ```
-5. Open a pull request against `main`. Fill out the checklist in `.github/pull_request_template.md`.
-6. Merging requires a passing CI workflow and review approval.
-
----
-
-## 4. Local Setup
+## 2. Local Setup
 
 ```bash
 git clone https://github.com/yyouretoast/SecAgent.git
 cd SecAgent
 
-# Using uv (recommended, matches uv.lock)
+# Recommended (uv, matches uv.lock & CI):
 uv sync --extra dev
 uv run pytest tests/ -v
 
-# Or using pip
+# Or using pip:
 python -m venv .venv
 source .venv/bin/activate  # Windows: .venv\Scripts\activate
 pip install -e ".[dev]"
 pytest tests/ -v
 ```
+
+---
+
+## 3. How to Add a New Policy Rule
+
+For simple invariants, prefer [`trace_expression`](../src/secagent/engine/rules/trace_expression.py) in YAML first. To add a new built-in rule type:
+
+1. **Declare schema validation** in [`src/secagent/engine/loader.py`](../src/secagent/engine/loader.py): add your `rule_type` to `SUPPORTED_RULE_TYPES`, `REQUIRED_CONDITION_FIELDS`, `CONDITION_FIELD_TYPES`, and `RULE_ID_PREFIXES`.
+2. **Implement a `BaseRule` subclass** under [`src/secagent/engine/rules/`](../src/secagent/engine/rules/) using `self.violation(span, evidence)` and export it from [`rules/__init__.py`](../src/secagent/engine/rules/__init__.py).
+3. **Register & test:** Add the evaluator to `RULE_REGISTRY` in [`src/secagent/engine/evaluator.py`](../src/secagent/engine/evaluator.py), add positive + negative unit tests in `tests/`, and add a regression case to [`scripts/benchmark_eval.py`](../scripts/benchmark_eval.py).
+
+---
+
+## 4. Subsystem Map
+
+| Subsystem | Scope | Primary Directory | Deliverable Artifact |
+| :--- | :--- | :--- | :--- |
+| **Harness & SDK** | Agent introspection, sandbox, isolation, MCP & runtime SDK | [`harness/`](../src/secagent/harness/), [`sdk/`](../src/secagent/sdk/) | Introspector, sandbox, isolator, MCP scanner & `SecAgentGuardrail` |
+| **Generator** | Attack synthesis, parameter fuzzing & suite caching | [`generator/`](../src/secagent/generator/) | Dynamic synthesizer, fuzzer & SHA-256 cache |
+| **Telemetry & OTLP** | OTel callbacks, OTLP ingestion & redaction | [`telemetry/`](../src/secagent/telemetry/) | OTel `gen_ai.*` callbacks, OTLP adapter & PII redactor |
+| **Policy Engine** | Declarative OWASP rules, AST DSL & reporting | [`engine/`](../src/secagent/engine/) | Strict YAML loader, 9 trace rule evaluators (10 YAML rules) & SARIF reporter |
+| **Action, CLI & UI** | CI gate, CLI commands & local/hosted dashboard | [`action.yml`](../action.yml), [`cli.py`](../src/secagent/cli.py), [`app.py`](../src/secagent/app.py), [`dashboard/`](../src/secagent/dashboard/), [`reporting/`](../src/secagent/reporting/) | Composite Action, Typer CLI, PR formatter & Streamlit UI |
+
+---
+
+## 5. Pull Request Workflow
+
+1. Create a focused branch following our naming convention (`feat/<story-id>-<short-name>`, `fix/<issue>-<short-name>`, or `docs/<short-name>`):
+   ```bash
+   git checkout -b feat/us4-9-custom-rule
+   ```
+2. **One story or focused change per PR** so `main` stays green and easy to review.
+3. Run the full local verification suite before pushing:
+   ```bash
+   uv run pytest tests/ -v
+   uv run ruff check .
+   uv run ruff format --check .
+   uv run mypy src/secagent
+   uv run python scripts/benchmark_eval.py
+   uv run python scripts/benchmark_eval.py --corpus
+   ```
+4. Open a pull request against `main` using [`.github/pull_request_template.md`](../.github/pull_request_template.md). Merging requires a passing `OWASP Policy Invariants & Action Gate` CI check and review approval.

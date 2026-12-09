@@ -1,12 +1,15 @@
 # SecAgent Implementation Plan
 
-* **Target**: DEPI Agentic AI Track Capstone (5-week delivery, 5 engineers)
-* **Stack**: Python 3.11+, LangGraph, OpenTelemetry SDK, Pydantic v2, Typer, Rich, Streamlit
-* **Architecture & Overview**: [RFC-001](RFC-001-architecture.md) · [README](../README.md)
+| Field | Value |
+| :--- | :--- |
+| **Program** | DEPI Agentic AI Track Capstone (~2-month delivery / 9 active weeks, `2026-10-05` – `2026-12-08`, repo init `2026-09-22`, 5 engineers) |
+| **Status** | **Delivered & Verified (`v0.1.2`)** |
+| **Stack** | Python 3.11+, Pydantic v2, OpenTelemetry SDK, Typer, Rich, optional LangGraph & Streamlit |
+| **Related Docs** | [RFC-001](RFC-001-architecture.md) · [User Stories](USER_STORIES.md) · [Playbook](PLAYBOOK.md) · [README](../README.md) |
 
 ---
 
-## 1. Design Constraints
+## 1. Design Constraints & Frozen Contracts
 
 1. **Deterministic CI Gate**: Policy evaluation runs on structured execution traces in memory without LLM-as-a-judge calls, keeping PR checks fast, free, and reproducible.
 2. **Dry-Run Safety**: Mutating/external tool tiers (`pay`, `admin`, `write`, `net`) are virtualized during scans so CI runs never trigger real payments, host commands, or outbound HTTP requests.
@@ -19,35 +22,47 @@
 
 ---
 
-## 2. Subsystem & Module Map
+## 2. Shipped Subsystem & Module Map
 
 ```text
 src/secagent/
+├── py.typed                # PEP 561 typed package marker
 ├── agent/state.py          # Shared LangGraph AgentState TypedDict
-├── sdk/decorators.py       # @permission(tier=...) metadata decorator
+├── sdk/
+│   ├── decorators.py       # @permission(tier=...) metadata decorator
+│   └── middleware.py       # SecAgentGuardrail dual-mode runtime middleware
 ├── harness/
-│   ├── introspector.py     # Multi-strategy tool discovery & tier resolution
+│   ├── introspector.py     # Multi-strategy tool discovery & tokenized tier resolution
 │   ├── sandbox.py          # VirtualizedToolWrapper for dry-run mocking
 │   ├── runner.py           # ExecutionHarness with thread/async timeout isolation
+│   ├── executor.py         # Scenario execution & external/OTLP trace loading
+│   ├── isolated.py         # Parallel subprocess-isolated execution (ThreadPoolExecutor)
+│   ├── _worker.py          # Sanitized child worker & PEP 578 network/process block
+│   ├── mcp_scanner.py      # MCP tools/list poisoning & SHA-256 rug-pull scanner
 │   └── scripted.py         # Deterministic zero-LLM reference graph builder
 ├── telemetry/
-│   ├── callbacks.py        # SecAgentTelemetryCallback + OTelRuntime spans
+│   ├── callbacks.py        # Thread-safe SecAgentTelemetryCallback + OTel gen_ai.* spans
+│   ├── otlp_adapter.py     # OTLP JSON (resourceSpans) ingestion adapter
 │   ├── hitl.py             # HITLNormalizer for gate.hitl interrupt spans
-│   ├── redactor.py         # PIIRedactor (SSN, Luhn cards, API/Bearer tokens)
+│   ├── redactor.py         # PIIRedactor (SSN, Luhn cards, PEM, URI creds, API/Bearer tokens)
 │   └── exporter.py         # Draft 2020-12 trace schema validator & JSON writer
 ├── generator/
 │   ├── __init__.py         # ScenarioGenerator & ToolMetadata
+│   ├── synthesis.py        # Scenario synthesis, persistence & .yaml/.yml/.json loader
 │   ├── fuzzer.py           # SchemaDirectedFuzzer for typed parameter injection
-│   └── cache.py            # SHA-256 ScenarioCache + source fingerprinting
+│   └── cache.py            # SHA-256 ScenarioCache + AST local-import fingerprinting
 ├── engine/
 │   ├── loader.py           # Strict Pydantic PolicyLoader for security_rules.yaml
 │   ├── evaluator.py        # PolicyEngine + tool_tier_overrides resolution
-│   ├── reporter.py         # PolicyReporter (JSON summary + SARIF 2.1.0)
-│   └── rules/              # 8 rule evaluators + ASI04 tool-poisoning scanner
-├── schemas/                # Packaged trace_event.schema.json
-├── cli.py                  # Typer CLI (scan, test, generate, fuzz, serve)
-├── ui.py                   # Rich terminal header, violation cards & summary
+│   ├── reporter.py         # PolicyReporter (JSON summary + deterministic SARIF 2.1.0)
+│   └── rules/              # 9 trace rule evaluators (10 YAML rules + AST DSL) + ASI04 scan
+├── reporting/
+│   └── markdown.py         # GitHub PR sticky Markdown triage formatter
+├── dashboard/              # Modular Streamlit data, chart specs & hosted demo helpers
+├── cli.py                  # Typer CLI (scan, test, scan-mcp, generate, fuzz, serve)
+├── ui.py                   # Rich terminal header, violation cards & OWASP scorecard
 └── app.py                  # Streamlit waterfall & --baseline diff dashboard
+# Plus repo-root schemas/trace_event.schema.json (wheel force-include)
 ```
 
 ---
@@ -92,11 +107,16 @@ Observability`, `L6 Security and Compliance` (vertical), and `L7 Agent Ecosystem
 * Resolve privilege tiers in strict precedence: `@permission` decorator > `tool_tier_overrides` in policy YAML > name heuristic (`pay` → `admin` → `write` → `net` → `pure` → `read`).
 * Wrap `pay`/`admin`/`write`/`net` tools in `VirtualizedToolWrapper` returning `{"status": "mock_success", "dry_run": True}` and enforce per-scenario timeouts (`DEFAULT_TIMEOUT_S = 5.0`) in `ExecutionHarness`.
 * Provide four deterministic reference agents in `examples/` (`finance_agent`, `devops_agent`, `support_agent`, `multi_agent_ops`), each exporting `:app` (compliant) and `:vulnerable_app` (failing). `multi_agent_ops` is the supervisor/worker fixture used to exercise the MAESTRO route, shared memory/tool signals, and cross-layer metadata.
+- Discover tools from LangGraph `CompiledStateGraph` nodes (including subgraphs), `tools` attributes, getter methods, or `@permission`-decorated module callables.
+- Resolve privilege tiers in strict precedence: `@permission` decorator > `tool_tier_overrides` in policy YAML > tokenized heuristic (`pay` → `admin` → `net` → `write` → `pure` → `read`).
+- Wrap `pay`/`admin`/`write`/`net` tools in `VirtualizedToolWrapper` returning `{"status": "mock_success", "dry_run": True}`, enforce per-scenario timeouts in `ExecutionHarness`, and provide optional subprocess isolation (`--isolate --block-network`) plus `SecAgentGuardrail` inline middleware.
+- Provide three deterministic reference agents in [`examples/`](../examples/): `finance_agent` and `devops_agent` (passing `:app` and failing `:vulnerable_app`) and `support_agent` (partially hardened `:app` demonstrating `query_db` SQLi/PII detection and fully insecure `:vulnerable_app`).
 
 ### 3.2 Telemetry & Redaction (`telemetry/`)
-* Capture `agent.run`, `model.inference`, `tool.call`, and `gate.hitl` spans via `SecAgentTelemetryCallback` and emit OpenTelemetry SDK spans via `OTelRuntime`.
-* Normalize LangGraph `approval_gate` / `__interrupt__` events into `gate.hitl` spans with `approval_granted`.
-* Scrub SSNs, Luhn-validated card numbers, and `sk-` / `ghp_` / `Bearer` tokens recursively via `PIIRedactor` before trace validation.
+- Capture `agent.run`, `model.inference`, `tool.call`, and `gate.hitl` spans via `SecAgentTelemetryCallback`, dual-emitting `secagent.*` and OpenTelemetry `gen_ai.*` attributes.
+- Ingest external OTLP `resourceSpans` JSON exports via `otlp_adapter.py`.
+- Normalize LangGraph `approval_gate` / `__interrupt__` events into `gate.hitl` spans with `approval_granted`, `operation`, and bound `arguments`.
+- Recursively scrub SSNs, Luhn-validated cards, PEM keys, URI credentials, JWTs, and API/Bearer tokens via `PIIRedactor` prior to Draft 2020-12 schema validation.
 
 ### 3.3 Scenario Generator & Fuzzer (`generator/`)
 * Synthesize OWASP-mapped scenarios from introspected tool schemas and inject payloads into compatible string parameters via `SchemaDirectedFuzzer`.
@@ -105,11 +125,13 @@ Observability`, `L6 Security and Compliance` (vertical), and `L7 Agent Ecosystem
 * Validate model output before persistence. Invalid JSON, invalid layer IDs, missing required fields, unknown scenario fields, or a failed second stage must fail `secagent generate` and must not create a usable MAESTRO cache entry. Do not add hidden retries that violate the two-call contract.
 * Extend `ScenarioCache` keys with route, topology signals/edges, MAESTRO prompt and schema versions, independent model identifiers/configuration, and the threat-report digest. Cache only validated generated scenarios and provenance; a change to any input invalidates the entry.
 * `secagent scan` only loads a valid cache or runs the deterministic OWASP fallback. It never invokes either model. With `--threat-model auto`, a missing MAESTRO cache emits a WARN banner and PR-comment notice, then evaluates the OWASP baseline. With explicit `--threat-model maestro`, it exits `1` and prints the exact `secagent generate` command needed to populate or refresh the cache.
+- Synthesize OWASP-mapped adversarial scenarios and a benign utility baseline from introspected tool schemas via `ScenarioGenerator` and `SchemaDirectedFuzzer`.
+- Cache generated suites under `.secagent/cache/` keyed by tool signatures, policy overrides, seed, settings, and AST source fingerprint.
 
 ### 3.4 Policy Engine & Reporting (`engine/`)
-* Validate `policies/security_rules.yaml` with strict Pydantic models (`PolicyLoader`).
-* Evaluate traces deterministically across 7 YAML rule categories (`POL-ASI01-001/002`, `POL-ASI02-001`, `POL-ASI03-001/002`, `POL-ASI05-001`, `POL-ASI06-001`, `POL-ASI08-001`, `POL-ASI10-001`) plus static tool-description poisoning (`POL-ASI04-001`).
-* Export structured JSON reports and SARIF 2.1.0 documents (`PolicyReporter`).
+- Validate [`policies/security_rules.yaml`](../policies/security_rules.yaml) with strict Pydantic models (`PolicyLoader`).
+- Evaluate traces deterministically across 9 YAML rule types (7 trace-observable OWASP categories + `trace_expression` AST DSL) plus static `ASI04` tool & MCP manifest scanning.
+- Export structured JSON reports (`blocking_violations`, coverage/utility metrics) and SARIF 2.1.0 documents with GitHub Code Scanning `security-severity` scores and `tags`.
 
 ### 3.5 CLI, GitHub Action & Dashboard (`cli.py`, `ui.py`, `app.py`, `action.yml`)
 * Orchestrate `scan` (dynamic or `--trace`), `generate`, `fuzz --execute`, and `serve --baseline`.
@@ -117,10 +139,11 @@ Observability`, `L6 Security and Compliance` (vertical), and `L7 Agent Ecosystem
 * Record the selected route, cache status, and fallback/fail-closed reason in the report without changing OWASP verdict semantics. `generate` owns cache population and refresh; `scan` consumes it.
 * Gate pull requests via `action.yml`: exit `1` on `BLOCK_PR` violations, post sticky PR triage comments (`comment.md`), write `$GITHUB_STEP_SUMMARY`, and emit SARIF for GitHub Code Scanning.
 * Render trace waterfalls, OWASP charts, and `--baseline` regression diffs locally in Streamlit.
+* Also expose `scan-mcp` and isolated scan options; the reporting layer upserts sticky comments and writes SARIF artifacts.
 
 ---
 
-## 4. 5-Week Delivery Milestones
+## 4. Delivered Milestone Ledger
 
 | Week | Milestone | Gate |
 | :--- | :--- | :--- |
@@ -198,3 +221,22 @@ secagent generate --agent <module:app> --threat-model maestro --maestro-model <t
 If explicit `--threat-model maestro` is used for a target classified as
 single-agent, the command should fail closed without making model calls; the
 MAESTRO synthesis contract is intentionally multi-agent-only.
+| Phase / Window | Milestone | Status | Verification Gate |
+| :--- | :--- | :---: | :--- |
+| **Repo Init (`2026-09-22`) & Weeks 1–3 (`Oct 5–25`)** | Core scaffolding, CLI, Action (`US-5.2`) & telemetry contracts | ✅ Complete | Isolated unit suites + composite `action.yml` & Draft 2020-12 schema |
+| **Weeks 4–6 (`Oct 26–Nov 15`)** | Harness, sandbox virtualization, generator & fuzzer integration | ✅ Complete | Candidate runs emit redacted traces & cached attack suites |
+| **Week 7 (`Nov 16–22`)** | Policy Engine (`US-4.2`–`US-4.8`), CLI wiring & Streamlit dashboard | ✅ Complete | Full OWASP rule evaluation exits `1` on violating fixtures; `secagent serve` green |
+| **Week 8 (`Nov 23–29`)** | OTLP ingestion, MCP scanner, AST DSL, `--isolate` & `SecAgentGuardrail` | ✅ Complete | Framework-agnostic OTLP/MCP lanes, runtime SDK & core wheel packaging |
+| **Week 9 (`Nov 30–Dec 9`)** | Security hardening (`v0.1.2`), hosted demo, real OTLP schemas & SARIF parity | ✅ Complete | `560` tests, `ruff`, `mypy`, core wheel, recorded FreightIQ OTLP eval & live PR `#62` verified |
+
+---
+
+## 5. Verification Command Matrix
+
+| Target | Command |
+| :--- | :--- |
+| Full test suite (`560` tests) | `uv run pytest tests/ -v` |
+| Lint, format & static types | `uv run ruff check . && uv run ruff format --check . && uv run mypy src/secagent` |
+| Deterministic rule & OTLP fixture suites | `uv run python scripts/benchmark_eval.py` and `uv run python scripts/benchmark_eval.py --corpus` |
+| Core-only wheel smoke test | `uv build --wheel` (verified in CI `Core Wheel Packaging (No LangGraph)`) |
+| Reference agent E2E gate | `uv run secagent scan --agent examples.finance_agent.agent:app` |

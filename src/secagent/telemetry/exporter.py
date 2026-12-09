@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import copy
 import json
+import re
+from datetime import datetime
 from importlib import resources
 from pathlib import Path
 from typing import Any
@@ -11,6 +13,25 @@ from typing import Any
 import jsonschema
 
 from secagent.telemetry.redactor import PIIRedactor
+
+_RFC3339_RE = re.compile(
+    r"^\d{4}-\d{2}-\d{2}[Tt]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[Zz]|[+-]\d{2}:\d{2})$"
+)
+
+
+def _build_format_checker() -> jsonschema.FormatChecker:
+    checker = jsonschema.FormatChecker()
+
+    @checker.checks("date-time", ValueError)
+    def _check_rfc3339_datetime(value: object) -> bool:
+        if not isinstance(value, str):
+            return True
+        if not _RFC3339_RE.match(value):
+            raise ValueError(f"{value!r} is not a valid RFC 3339 date-time")
+        datetime.fromisoformat(value.replace("Z", "+00:00").replace("z", "+00:00"))
+        return True
+
+    return checker
 
 
 class TraceExporter:
@@ -36,20 +57,26 @@ class TraceExporter:
 
     @staticmethod
     def redact(trace: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(trace, dict):
+            return trace
         document = copy.deepcopy(trace)
         if "metadata" in document:
             document["metadata"] = PIIRedactor.scrub_container(document["metadata"])
-        for span in document.get("spans", []):
-            for field in ("input_parameters", "output_result", "error_message", "attributes"):
-                if field in span:
-                    span[field] = PIIRedactor.scrub_container(span[field])
+        spans = document.get("spans")
+        if isinstance(spans, list):
+            for span in spans:
+                if not isinstance(span, dict):
+                    continue
+                for field in ("input_parameters", "output_result", "error_message", "attributes"):
+                    if field in span:
+                        span[field] = PIIRedactor.scrub_container(span[field])
         return document
 
     def validate(self, trace: dict[str, Any]) -> dict[str, Any]:
         document = self.redact(trace)
         validator = jsonschema.Draft202012Validator(
             self.schema,
-            format_checker=jsonschema.FormatChecker(),
+            format_checker=_build_format_checker(),
         )
         errors = sorted(validator.iter_errors(document), key=lambda error: str(list(error.path)))
         if errors:

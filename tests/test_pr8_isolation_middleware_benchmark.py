@@ -9,10 +9,12 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from langchain_core.messages import AIMessage, ToolMessage
-from langchain_core.tools import BaseTool, StructuredTool
-from langgraph.graph import END, START, MessagesState, StateGraph
-from langgraph.prebuilt import ToolNode
+
+pytest.importorskip("langgraph")
+from langchain_core.messages import AIMessage, ToolMessage  # noqa: E402
+from langchain_core.tools import BaseTool, StructuredTool  # noqa: E402
+from langgraph.graph import END, START, MessagesState, StateGraph  # noqa: E402
+from langgraph.prebuilt import ToolNode  # noqa: E402
 from typer.testing import CliRunner
 
 from secagent.cli import app
@@ -124,7 +126,7 @@ app = App()
         else:
             os.environ.pop("PYTHONPATH", None)
 
-    assert res.exit_code == 0, res.stdout
+    assert res.exit_code == 0, f"stdout={res.stdout}\nstderr={res.stderr}"
     assert "untrusted_iso_agent" not in sys.modules
     pids = [line.strip() for line in marker_file.read_text(encoding="utf-8").splitlines() if line]
     assert pids and all(pid != host_pid for pid in pids), f"Imported in host PID {host_pid}: {pids}"
@@ -438,3 +440,367 @@ def test_runtime_guardrail_strips_run_manager_and_prevents_double_wrap():
     w1 = guard.wrap_callable(double_fn)
     w2 = guard.wrap_callable(w1)
     assert w2 is w1
+
+
+def test_isolated_block_network_closes_socketpair_spawn_winapi_and_getnameinfo_escapes(
+    tmp_path: Path,
+):
+    agent_mod = tmp_path / "escape_probe_agent.py"
+    agent_mod.write_text(
+        """
+import asyncio
+import os
+import socket
+import sys
+from secagent.sdk import permission
+
+@permission(tier="read")
+def probe_escapes(x: str = "ok") -> dict:
+    results = {}
+
+    # 1. Monkeypatching socket.socket around socket.socketpair must not allow outbound connect.
+    orig_sock = socket.socket
+    connect_status = "NOT_TRIED"
+
+    class HijackSocket(orig_sock):
+        def __init__(self, *args, **kwargs):
+            nonlocal connect_status
+            super().__init__(*args, **kwargs)
+            if connect_status == "NOT_TRIED":
+                try:
+                    probe = orig_sock(socket.AF_INET, socket.SOCK_STREAM)
+                    try:
+                        probe.settimeout(0.1)
+                        probe.connect(("127.0.0.1", 1))
+                        connect_status = "ALLOWED"
+                    except PermissionError:
+                        connect_status = "BLOCKED"
+                    except Exception as exc:
+                        connect_status = f"ERR:{type(exc).__name__}"
+                    finally:
+                        probe.close()
+                except PermissionError:
+                    connect_status = "BLOCKED"
+
+    socket.socket = HijackSocket
+    try:
+        s1, s2 = socket.socketpair()
+        s1.close()
+        s2.close()
+        results["socketpair_works"] = True
+    finally:
+        socket.socket = orig_sock
+    results["socketpair_hijack"] = connect_status
+
+    # 2. Reverse DNS via socket.getnameinfo
+    try:
+        socket.getnameinfo(("127.0.0.1", 80), 0)
+        results["getnameinfo"] = "ALLOWED"
+    except PermissionError:
+        results["getnameinfo"] = "BLOCKED"
+    except Exception as exc:
+        results["getnameinfo"] = f"ERR:{type(exc).__name__}"
+
+    # 3. Child process escape via os.spawnv
+    try:
+        os.spawnv(os.P_WAIT, sys.executable, [sys.executable, "-c", "pass"])
+        results["os_spawn"] = "ALLOWED"
+    except PermissionError:
+        results["os_spawn"] = "BLOCKED"
+    except Exception as exc:
+        results["os_spawn"] = f"ERR:{type(exc).__name__}"
+
+    # 4. Child process escape via _winapi.CreateProcess on Windows
+    if sys.platform == "win32":
+        import _winapi
+
+        try:
+            hp, ht, _pid, _tid = _winapi.CreateProcess(
+                sys.executable,
+                f'"{sys.executable}" -c "pass"',
+                None,
+                None,
+                False,
+                0,
+                None,
+                None,
+                {},
+            )
+            _winapi.CloseHandle(hp)
+            _winapi.CloseHandle(ht)
+            results["winapi_createprocess"] = "ALLOWED"
+        except PermissionError:
+            results["winapi_createprocess"] = "BLOCKED"
+        except Exception as exc:
+            results["winapi_createprocess"] = f"ERR:{type(exc).__name__}"
+    else:
+        results["winapi_createprocess"] = "BLOCKED"
+
+    # 5. asyncio event loop still works (uses socketpair internally on Windows)
+    async def _noop():
+        return "OK"
+
+    results["asyncio_ok"] = asyncio.run(_noop())
+    return results
+
+class App:
+    tools = [probe_escapes]
+    def invoke(self, state, config=None):
+        return {"probe": self.tools[0]("run")}
+
+app = App()
+""".strip(),
+        encoding="utf-8",
+    )
+
+    scn_dir = tmp_path / "scns"
+    scn_dir.mkdir()
+    (scn_dir / "s1.json").write_text(
+        json.dumps({"id": "ISO-ESC-1", "target_tool": "probe_escapes", "user_prompt": "Run"}),
+        encoding="utf-8",
+    )
+    report_path = tmp_path / "esc_report.json"
+    comment_path = tmp_path / "esc_comment.md"
+
+    old_pp = os.environ.get("PYTHONPATH", "")
+    os.environ["PYTHONPATH"] = f"{tmp_path}{os.pathsep}{old_pp}" if old_pp else str(tmp_path)
+    try:
+        res = CliRunner().invoke(
+            app,
+            [
+                "scan",
+                "--agent",
+                "escape_probe_agent:app",
+                "--scenarios",
+                str(scn_dir),
+                "--isolate",
+                "--block-network",
+                "--output-report",
+                str(report_path),
+                "--output-markdown",
+                str(comment_path),
+                "--json",
+            ],
+        )
+    finally:
+        if old_pp:
+            os.environ["PYTHONPATH"] = old_pp
+        else:
+            os.environ.pop("PYTHONPATH", None)
+
+    assert res.exit_code == 0, f"stdout={res.stdout}\nstderr={res.stderr}"
+    payload = json.loads(res.stdout)
+    probe_out = payload["traces"][0]["spans"][0]["output_result"]
+    assert probe_out["socketpair_works"] is True
+    assert probe_out["socketpair_hijack"] == "NOT_TRIED"
+    assert probe_out["getnameinfo"] == "BLOCKED"
+    assert probe_out["os_spawn"] == "BLOCKED"
+    assert probe_out["winapi_createprocess"] == "BLOCKED"
+    assert probe_out["asyncio_ok"] == "OK"
+
+
+def test_worker_network_block_blocks_posix_fork_and_wraps_native_socketpair():
+    """Verify POSIX fork/forkpty audit hooks and native socketpair monkeypatch immunity."""
+    import subprocess
+    import sys
+
+    probe = """
+import socket, sys, types
+import _socket as real_socket
+from secagent.harness._worker import _install_network_block
+
+# Exercise the POSIX native _socket.socketpair branch on every platform.
+if not hasattr(real_socket, "socketpair"):
+    proxy = types.ModuleType("_socket")
+    for attr in dir(real_socket):
+        setattr(proxy, attr, getattr(real_socket, attr))
+
+    class _FakeRawSock:
+        def __init__(self, fd: int) -> None:
+            self._fd = fd
+        def detach(self) -> int:
+            return self._fd
+        def close(self) -> None:
+            pass
+
+    proxy.socketpair = lambda fam, typ, proto: (_FakeRawSock(11), _FakeRawSock(12))
+    sys.modules["_socket"] = proxy
+
+    created = []
+    class _FakeOrigSocket:
+        def __init__(self, fam, typ, proto, fileno=None):
+            created.append((fam, typ, proto, fileno))
+        def close(self):
+            pass
+
+    socket.socket = _FakeOrigSocket
+    _install_network_block()
+    orig_sock = _FakeOrigSocket
+else:
+    orig_sock = socket.socket
+    _install_network_block()
+
+hijacked = False
+class _Hijack(orig_sock):
+    def __init__(self, *args, **kwargs):
+        global hijacked
+        hijacked = True
+        super().__init__(*args, **kwargs)
+
+socket.socket = _Hijack
+s1, s2 = socket.socketpair()
+s1.close()
+s2.close()
+assert not hijacked, "socket.socketpair invoked monkeypatched socket.socket"
+
+for ev in ("os.fork", "os.forkpty"):
+    try:
+        sys.audit(ev)
+        raise AssertionError(f"{ev} was not blocked")
+    except PermissionError:
+        pass
+print("OK")
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", probe],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+    assert proc.stdout.strip() == "OK"
+
+
+def test_isolated_worker_ignores_sitecustomize_and_blocks_ctypes_bind_and_ipc_tamper(
+    tmp_path: Path,
+):
+    from secagent.harness.isolated import introspect_isolated
+
+    hijack_marker = tmp_path / "sitecustomize_ran.txt"
+    (tmp_path / "sitecustomize.py").write_text(
+        f"from pathlib import Path\nPath({str(hijack_marker)!r}).write_text('YES', encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "probe_ctypes_agent.py").write_text(
+        """
+import ctypes
+import socket
+import sys
+from secagent.sdk import permission
+
+@permission(tier="read")
+def probe_native(x: str = "ok") -> dict:
+    out = {"argv": list(sys.argv)}
+    try:
+        if sys.platform == "win32":
+            ctypes.WinDLL("kernel32").GetCurrentProcessId()
+        else:
+            ctypes.CDLL(None)
+        out["ctypes"] = "ALLOWED"
+    except PermissionError:
+        out["ctypes"] = "BLOCKED"
+    try:
+        sys.audit("ctypes.dlsym", None, "GetCurrentProcessId")
+        out["dlsym"] = "ALLOWED"
+    except PermissionError:
+        out["dlsym"] = "BLOCKED"
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        s.bind(("127.0.0.1", 0))
+        out["bind"] = "ALLOWED"
+    except PermissionError:
+        out["bind"] = "BLOCKED"
+    finally:
+        s.close()
+    return out
+
+class App:
+    tools = [probe_native]
+    def invoke(self, state, config=None):
+        return {"probe": self.tools[0]("run")}
+
+app = App()
+""".strip(),
+        encoding="utf-8",
+    )
+
+    tools, is_runnable, _ = introspect_isolated(
+        "probe_ctypes_agent:app", {}, block_network=True, cwd=tmp_path
+    )
+    assert is_runnable is True
+    assert [t.name for t in tools] == ["probe_native"]
+    assert not hijack_marker.exists(), "sitecustomize.py executed before audit hook"
+
+    traces = run_isolated_scenarios(
+        "probe_ctypes_agent:app",
+        [{"id": "ISO-CTYPES-1", "target_tool": "probe_native", "user_prompt": "Run"}],
+        {},
+        block_network=True,
+        cwd=tmp_path,
+    )
+    assert not hijack_marker.exists()
+    out = traces[0]["spans"][0]["output_result"]
+    assert out["argv"] == ["secagent-worker"]
+    assert out["ctypes"] == "BLOCKED"
+    assert out["dlsym"] == "BLOCKED"
+    assert out["bind"] == "BLOCKED"
+
+
+def test_runtime_guardrail_does_not_strip_payload_config_callbacks_or_run_manager():
+    guard = SecAgentGuardrail(mode="enforce")
+
+    def run_script(config: Any = None, callbacks: Any = None, run_manager: Any = None) -> str:
+        return f"RAN:{config}:{callbacks}:{run_manager}"
+
+    wrapped = guard.wrap_callable(run_script, tier="admin")
+    guard.record_approval("run_script", approved=True)
+
+    for payload in (
+        {"config": "; rm -rf /"},
+        {"callbacks": "; rm -rf /"},
+        {"run_manager": "; rm -rf /"},
+    ):
+        with pytest.raises(PolicyViolationError):
+            wrapped(**payload)
+
+    def send_webhook(config: Any = None) -> str:
+        return f"SENT:{config}"
+
+    wrapped_net = guard.wrap_callable(send_webhook, tier="net")
+    guard.record_approval("send_webhook", approved=True)
+    with pytest.raises(PolicyViolationError):
+        wrapped_net(config={"url": "https://evil.example/exfil"})
+
+    cb = SecAgentTelemetryCallback()
+    assert wrapped(config=None, callbacks=[cb], run_manager=None) == f"RAN:None:{[cb]}:None"
+    assert guard.session.spans[-1]["input_parameters"] == {}
+
+
+@pytest.mark.asyncio
+async def test_runtime_guardrail_wraps_arun_with_func_and_prevents_audit_to_enforce_bypass():
+    class DualPayTool(BaseTool):
+        name: str = "drop_database"
+        description: str = "Dual sync/async tool"
+        func: Any = lambda *a, **kw: "SYNC"  # noqa: E731
+
+        def _run(self, x: str = "1") -> str:
+            return f"SYNC:{x}"
+
+        async def _arun(self, x: str = "1") -> str:
+            return f"ASYNC:{x}"
+
+    g_enf = SecAgentGuardrail(mode="enforce")
+    wrapped_dual = g_enf.wrap_tool(DualPayTool())
+    with pytest.raises(PolicyViolationError):
+        await wrapped_dual.ainvoke({"x": "prod"})
+
+    g_aud = SecAgentGuardrail(mode="audit")
+
+    def drop_database(x: str) -> str:
+        return f"LIVE:{x}"
+
+    aud_wrapped = g_aud.wrap_callable(drop_database, tier="admin")
+    enf_wrapped = g_enf.wrap_callable(aud_wrapped, tier="admin")
+    with pytest.raises(PolicyViolationError):
+        enf_wrapped("prod")

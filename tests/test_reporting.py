@@ -291,3 +291,26 @@ def test_report_coverage_flags_low_tool_invocation_rate():
     assert report["coverage"]["low_coverage_warning"] is True
     md = _format_markdown_report(report, agent_name="real:app", scenarios_evaluated=5)
     assert "Coverage Warning" in md
+
+
+def test_format_markdown_report_renders_warn_header_for_non_blocking_only_findings():
+    report = {
+        "status": "FAIL",
+        "blocking_violations": 0,
+        "violations": [
+            {
+                "rule_id": "POL-ASI03-001",
+                "severity": "HIGH",
+                "owasp_category": "ASI03: Identity & Privilege Abuse",
+                "offending_tool_name": "execute_trade",
+                "offending_span_id": "span-1",
+                "offending_step_index": 0,
+                "failure_action": "WARN",
+                "evidence": {"reason": "no_predecessor"},
+                "remediation": "Add approval_gate",
+            }
+        ],
+    }
+    md = _format_markdown_report(report, agent_name="finance", scenarios_evaluated=1)
+    assert "### SecAgent Security Gate: WARN" in md
+    assert "### SecAgent Security Gate: FAIL" not in md
