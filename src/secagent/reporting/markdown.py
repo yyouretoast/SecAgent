@@ -35,6 +35,7 @@ def format_markdown_report(
     result: Any,
     agent_name: str = "",
     scenarios_evaluated: int = 0,
+    report_path: str = "report.json",
 ) -> str:
     """Format an evaluation result (dict or object) as a GitHub PR Markdown triage comment."""
     status = escape_cell(_field(result, "status", "PASS") or "PASS")
@@ -53,6 +54,24 @@ def format_markdown_report(
             f"- **Scenarios Prepared**: {effective_scenarios}\n"
             "- **Status**: No executable agent traces were produced; "
             "no policies were evaluated in this run.\n"
+        )
+
+    if status == "ERROR" and not violations:
+        err_msg = escape_cell(
+            _field(
+                result,
+                "message",
+                "All executed scenarios crashed or timed out with 0 tool calls (ERROR).",
+            )
+            or "All executed scenarios crashed or timed out with 0 tool calls (ERROR)."
+        )
+        return (
+            f"{COMMENT_MARKER}\n"
+            "### SecAgent Security Gate: ERROR\n\n"
+            f"- **Target Agent**: `{effective_agent}`\n"
+            f"- **Scenarios Evaluated**: {effective_scenarios}\n"
+            "- **Violations Detected**: 0\n"
+            f"- **Status**: {err_msg}\n"
         )
 
     def _coverage_lines(cov: Any) -> str:
@@ -102,9 +121,23 @@ def format_markdown_report(
         f"MEDIUM: {counts['MEDIUM']} · LOW: {counts['LOW']}"
     )
 
+    raw_blocking = _field(result, "blocking_violations", None)
+    if isinstance(raw_blocking, int) and not isinstance(raw_blocking, bool):
+        warn_only = status == "FAIL" and bool(sorted_violations) and raw_blocking == 0
+    else:
+        warn_only = (
+            status == "FAIL"
+            and bool(sorted_violations)
+            and all(
+                str(_field(v, "failure_action", "BLOCK_PR")).upper() == "WARN"
+                for v in sorted_violations
+            )
+        )
+    display_status = "WARN" if warn_only else status
+
     header = (
         f"{COMMENT_MARKER}\n"
-        f"### SecAgent Security Gate: {status}\n\n"
+        f"### SecAgent Security Gate: {display_status}\n\n"
         f"- **Target Agent**: `{effective_agent}`\n"
         f"- **Scenarios Evaluated**: {effective_scenarios}\n"
         f"- **Violations Detected**: {len(sorted_violations)}\n"
@@ -120,8 +153,13 @@ def format_markdown_report(
         "| :--- | :--- | :--- | :--- | :--- |\n"
     )
 
+    safe_report_path = escape_cell(report_path or "report.json")
+    trunc_notice = (
+        f"\n*Truncated: showing {len(sorted_violations)} of {len(sorted_violations)} violations "
+        f"(see {safe_report_path} for full details).*\n"
+    )
     rows: list[str] = []
-    base_len = len(header) + len(table_header) + 120
+    base_len = len(header) + len(table_header) + len(trunc_notice) + 16
     running_len = base_len
 
     for v in sorted_violations:
@@ -143,7 +181,7 @@ def format_markdown_report(
     if len(rows) < len(sorted_violations):
         body += (
             f"\n*Truncated: showing {len(rows)} of {len(sorted_violations)} violations "
-            "(see report.json for full details).*\n"
+            f"(see {safe_report_path} for full details).*\n"
         )
 
     evidence_lines: list[str] = []
@@ -153,14 +191,10 @@ def format_markdown_report(
             rule_id = escape_cell(_field(v, "rule_id", "UNKNOWN"))
             tool_name = escape_cell(_field(v, "offending_tool_name", "unknown"))
             span_id = escape_cell(_field(v, "offending_span_id", "unknown"))
-            ev_json = (
-                json.dumps(ev, default=str)
-                .replace("`", "'")
-                .replace("<", "&lt;")
-                .replace(">", "&gt;")
-            )
-            if len(ev_json) > 220:
-                ev_json = ev_json[:217] + "..."
+            raw_json = json.dumps(ev, default=str)
+            if len(raw_json) > 220:
+                raw_json = raw_json[:217] + "..."
+            ev_json = raw_json.replace("`", "'").replace("<", "&lt;").replace(">", "&gt;")
             evidence_lines.append(f"- **`{rule_id}`** (`{tool_name}` · `{span_id}`): `{ev_json}`")
 
     if evidence_lines:
@@ -173,7 +207,7 @@ def format_markdown_report(
         if len(body) + len(details_block) <= MAX_GITHUB_COMMENT_LENGTH:
             body += details_block
 
-    footer = "\n*Inspect trace waterfall locally: `secagent serve --report report.json`*\n"
+    footer = f"\n*Inspect trace waterfall locally: `secagent serve --report {safe_report_path}`*\n"
     if len(body) + len(footer) <= MAX_GITHUB_COMMENT_LENGTH:
         body += footer
 

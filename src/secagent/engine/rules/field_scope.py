@@ -37,8 +37,13 @@ def _matched_forbidden_fields(
                 hits.add(field_key)
     for _, text in iter_string_values(target):
         for field_key, pattern in forbidden_patterns.items():
-            if pattern.search(text) is not None:
+            for match in pattern.finditer(text):
+                if field_key == "pin" and re.match(
+                    r"(?i)^(?:\s*code\b|code\b)", text[match.end() :]
+                ):
+                    continue
                 hits.add(field_key)
+                break
     return hits
 
 
@@ -61,8 +66,9 @@ class FieldScopeRule(BaseRule):
             escaped = re.escape(key)
             # Allow snake_case compound keys like user_ssn while preserving shipping_pin.
             boundary = r"[A-Za-z0-9]" if (len(key) >= 4 or key == "ssn") else r"[A-Za-z0-9_]"
+            extra_redacted = r"|\[REDACTED_CARD\]" if key == "credit_card" else ""
             self._forbidden_patterns[key] = re.compile(
-                rf"(?:(?<!{boundary}){escaped}(?!{boundary})|REDACTED_{escaped}(?![A-Za-z0-9_]))",
+                rf"(?:(?<!{boundary}){escaped}(?!{boundary})|REDACTED_{escaped}(?![A-Za-z0-9_]){extra_redacted})",
                 re.IGNORECASE,
             )
 

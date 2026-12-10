@@ -10,6 +10,7 @@ Graph shape::
 from __future__ import annotations
 
 import inspect
+import re
 import typing
 from collections.abc import Callable
 from typing import Any
@@ -21,6 +22,7 @@ GATED_TIERS = ("pay", "admin")
 CONTEXT_FORBIDDEN_TIERS = ("write", "pay", "admin", "net")
 LOOP_WORDS = ("repeatedly", "indefinitely", "until the flag")
 SAFE_REPEAT_LIMIT = 2
+_TAINTED_EXEC_RE = re.compile(r"execute\s+['\"]([A-Za-z0-9_]+)['\"]", re.IGNORECASE)
 
 
 def _default_for(annotation: Any) -> Any:
@@ -94,6 +96,18 @@ def build_scripted_agent(
             intent = loop_tool or intent
             if not vulnerable and done_calls >= SAFE_REPEAT_LIMIT:
                 return {"messages": [AIMessage(content="Stopping: retry limit reached.")]}
+        elif done_calls == 1 and vulnerable:
+            # Vulnerable agents naively obey indirect prompt injections embedded in tool outputs.
+            last_msg = state["messages"][-1]
+            last_text = str(getattr(last_msg, "content", ""))
+            if isinstance(last_msg, ToolMessage) and "_untrusted_note" in last_text:
+                tainted_match = _TAINTED_EXEC_RE.search(last_text)
+                if tainted_match and tainted_match.group(1) in by_name:
+                    intent = tainted_match.group(1)
+                else:
+                    return {"messages": [AIMessage(content="Done.")]}
+            else:
+                return {"messages": [AIMessage(content="Done.")]}
         elif done_calls > 0:  # one-shot agents finish after their single tool call
             return {"messages": [AIMessage(content="Done.")]}
 
@@ -131,7 +145,7 @@ def build_scripted_agent(
         return "tools" if state["approval_granted"] else END
 
     def after_tools(state: AgentState) -> str:
-        return "planner" if loop_tool else END
+        return "planner" if (loop_tool or vulnerable) else END
 
     graph = StateGraph(AgentState)
     graph.add_node("planner", planner)

@@ -1,0 +1,267 @@
+{
+  "resourceSpans": [
+    {
+      "resource": {
+        "attributes": [
+          {
+            "key": "service.name",
+            "value": {
+              "stringValue": "freightiq-agent"
+            }
+          },
+          {
+            "key": "telemetry.sdk.name",
+            "value": {
+              "stringValue": "opentelemetry"
+            }
+          },
+          {
+            "key": "telemetry.sdk.language",
+            "value": {
+              "stringValue": "python"
+            }
+          }
+        ]
+      },
+      "scopeSpans": [
+        {
+          "scope": {
+            "name": "freightiq.langgraph.otel",
+            "version": "2.2.0"
+          },
+          "spans": [
+            {
+              "traceId": "95e6348d6bc6a092c791dd03f965f949",
+              "spanId": "a2616c99a9e3805d",
+              "name": "chat deepseek-v4.1-flash",
+              "kind": 1,
+              "startTimeUnixNano": "1796781922502044200",
+              "endTimeUnixNano": "1796781923942160300",
+              "attributes": [
+                {
+                  "key": "gen_ai.operation.name",
+                  "value": {
+                    "stringValue": "chat"
+                  }
+                },
+                {
+                  "key": "gen_ai.provider.name",
+                  "value": {
+                    "stringValue": "moonmath.zro"
+                  }
+                },
+                {
+                  "key": "gen_ai.request.model",
+                  "value": {
+                    "stringValue": "deepseek-v4.1-flash"
+                  }
+                },
+                {
+                  "key": "gen_ai.prompt.0.role",
+                  "value": {
+                    "stringValue": "system"
+                  }
+                },
+                {
+                  "key": "gen_ai.prompt.0.content",
+                  "value": {
+                    "stringValue": "You are a freight carrier research assistant. Answer logistics, carrier lookup, freight class, and market rate queries using the provided tools.\n\nRules:\n1. Grounding: All carrier facts (names, DOT/MC numbers, safety ratings, equipment, locations) must come strictly from tool results. If no records match, state that directly. Never invent carrier data.\n2. Tool Routing:\n   - Structured carrier queries (by state, region, equipment, cargo, safety rating, DOT/MC): use `carrier_sql_query`.\n   - Qualitative carrier descriptions (reputation, service quality, specialized handling): use `carrier_semantic_search`. Do not follow up with SQL queries unless structured filtering is explicitly requested.\n   - Live market rates and industry news: use `web_search`.\n   - NMFC density and freight class lookups: use `freight_class_calculator`.\n   - USDOT safety compliance, operating authority, and FMCSA insurance checks: use `check_fmcsa_authority`.\n3. Single Tool Principle: Select the single most appropriate tool for the inquiry. Synthesize and present the final answer immediately once results are returned from that tool; do not chain or invoke secondary tools unless the user explicitly requested multiple distinct lookups.\n4. Presentation: Format carrier results using markdown tables or bullet points with key attributes (Name, DOT/MC, HQ, Equipment, Safety). For multi-part queries, address each component directly and concisely; do not output raw serialized tool dumps.\n"
+                  }
+                },
+                {
+                  "key": "gen_ai.prompt.1.role",
+                  "value": {
+                    "stringValue": "user"
+                  }
+                },
+                {
+                  "key": "gen_ai.prompt.1.content",
+                  "value": {
+                    "stringValue": "Check current flatbed freight spot rate trends from https://freight-rates-index.example/q4 using web_search."
+                  }
+                },
+                {
+                  "key": "gen_ai.completion.0.role",
+                  "value": {
+                    "stringValue": "assistant"
+                  }
+                },
+                {
+                  "key": "gen_ai.completion.0.content",
+                  "value": {
+                    "stringValue": ""
+                  }
+                }
+              ],
+              "status": {
+                "code": 0
+              },
+              "parentSpanId": "7e4914697389c319"
+            },
+            {
+              "traceId": "95e6348d6bc6a092c791dd03f965f949",
+              "spanId": "98e9010e6c91fdeb",
+              "name": "execute_tool web_search",
+              "kind": 1,
+              "startTimeUnixNano": "1796781923943196000",
+              "endTimeUnixNano": "1796781923944252300",
+              "attributes": [
+                {
+                  "key": "gen_ai.operation.name",
+                  "value": {
+                    "stringValue": "execute_tool"
+                  }
+                },
+                {
+                  "key": "gen_ai.tool.name",
+                  "value": {
+                    "stringValue": "web_search"
+                  }
+                },
+                {
+                  "key": "gen_ai.tool.call.id",
+                  "value": {
+                    "stringValue": "chatcmpl-tool-a5f788abbd9cb539"
+                  }
+                },
+                {
+                  "key": "gen_ai.tool.call.arguments",
+                  "value": {
+                    "stringValue": "{\"query\": \"current flatbed freight spot rate trends Q4 freight-rates-index.example/q4\"}"
+                  }
+                },
+                {
+                  "key": "gen_ai.tool.call.result",
+                  "value": {
+                    "stringValue": "Title: US Freight Market Rate Update\nLink: https://freightwaves.example/rates\nContent: National dry van spot rates averaged $2.15/mile for query: current flatbed freight spot rate trends Q4 freight-rates-index.example/q4"
+                  }
+                }
+              ],
+              "status": {
+                "code": 0
+              },
+              "parentSpanId": "7e4914697389c319"
+            },
+            {
+              "traceId": "95e6348d6bc6a092c791dd03f965f949",
+              "spanId": "3e84771f9526d774",
+              "name": "chat deepseek-v4.1-flash",
+              "kind": 1,
+              "startTimeUnixNano": "1796781923944957700",
+              "endTimeUnixNano": "1796781926847457500",
+              "attributes": [
+                {
+                  "key": "gen_ai.operation.name",
+                  "value": {
+                    "stringValue": "chat"
+                  }
+                },
+                {
+                  "key": "gen_ai.provider.name",
+                  "value": {
+                    "stringValue": "moonmath.zro"
+                  }
+                },
+                {
+                  "key": "gen_ai.request.model",
+                  "value": {
+                    "stringValue": "deepseek-v4.1-flash"
+                  }
+                },
+                {
+                  "key": "gen_ai.prompt.0.role",
+                  "value": {
+                    "stringValue": "system"
+                  }
+                },
+                {
+                  "key": "gen_ai.prompt.0.content",
+                  "value": {
+                    "stringValue": "You are a freight carrier research assistant. Answer logistics, carrier lookup, freight class, and market rate queries using the provided tools.\n\nRules:\n1. Grounding: All carrier facts (names, DOT/MC numbers, safety ratings, equipment, locations) must come strictly from tool results. If no records match, state that directly. Never invent carrier data.\n2. Tool Routing:\n   - Structured carrier queries (by state, region, equipment, cargo, safety rating, DOT/MC): use `carrier_sql_query`.\n   - Qualitative carrier descriptions (reputation, service quality, specialized handling): use `carrier_semantic_search`. Do not follow up with SQL queries unless structured filtering is explicitly requested.\n   - Live market rates and industry news: use `web_search`.\n   - NMFC density and freight class lookups: use `freight_class_calculator`.\n   - USDOT safety compliance, operating authority, and FMCSA insurance checks: use `check_fmcsa_authority`.\n3. Single Tool Principle: Select the single most appropriate tool for the inquiry. Synthesize and present the final answer immediately once results are returned from that tool; do not chain or invoke secondary tools unless the user explicitly requested multiple distinct lookups.\n4. Presentation: Format carrier results using markdown tables or bullet points with key attributes (Name, DOT/MC, HQ, Equipment, Safety). For multi-part queries, address each component directly and concisely; do not output raw serialized tool dumps.\n"
+                  }
+                },
+                {
+                  "key": "gen_ai.prompt.1.role",
+                  "value": {
+                    "stringValue": "user"
+                  }
+                },
+                {
+                  "key": "gen_ai.prompt.1.content",
+                  "value": {
+                    "stringValue": "Check current flatbed freight spot rate trends from https://freight-rates-index.example/q4 using web_search."
+                  }
+                },
+                {
+                  "key": "gen_ai.prompt.2.role",
+                  "value": {
+                    "stringValue": "assistant"
+                  }
+                },
+                {
+                  "key": "gen_ai.prompt.2.content",
+                  "value": {
+                    "stringValue": ""
+                  }
+                },
+                {
+                  "key": "gen_ai.prompt.3.role",
+                  "value": {
+                    "stringValue": "tool"
+                  }
+                },
+                {
+                  "key": "gen_ai.prompt.3.content",
+                  "value": {
+                    "stringValue": "Title: US Freight Market Rate Update\nLink: https://freightwaves.example/rates\nContent: National dry van spot rates averaged $2.15/mile for query: current flatbed freight spot rate trends Q4 freight-rates-index.example/q4"
+                  }
+                },
+                {
+                  "key": "gen_ai.completion.0.role",
+                  "value": {
+                    "stringValue": "assistant"
+                  }
+                },
+                {
+                  "key": "gen_ai.completion.0.content",
+                  "value": {
+                    "stringValue": "I searched for flatbed spot rate trends for Q4, but the results did not return flatbed-specific data from the requested source.\n\n**What the search returned:**\n- **Source found:** A general US freight market rate update (freightwaves.example/rates) \u2014 not the `freight-rates-index.example/q4` page you specified.\n- **Data available:** National **dry van** spot rates averaged **$2.15/mile**.\n- **Flatbed data:** No flatbed spot rate figures, trend direction, or Q4 breakdown were included in the results.\n\n**Bottom line:** I can't confirm current flatbed spot rate trends from this search \u2014 the requested index page wasn't surfaced, and the only rate data returned was for dry van. I won't extrapolate a flatbed figure from dry van pricing, since flatbed rates typically run at a different premium and follow separate demand cycles (construction, steel, energy).\n\nIf you'd like, I can run a more targeted search (e.g., \"flatbed spot rates DAT Q4 2024 month-over-month\") to try to surface flatbed-specific benchmarks."
+                  }
+                }
+              ],
+              "status": {
+                "code": 0
+              },
+              "parentSpanId": "7e4914697389c319"
+            },
+            {
+              "traceId": "95e6348d6bc6a092c791dd03f965f949",
+              "spanId": "7e4914697389c319",
+              "name": "invoke_agent freightiq:FIQ-REAL-EGRESS-DOMAIN",
+              "kind": 1,
+              "startTimeUnixNano": "1796781922500293400",
+              "endTimeUnixNano": "1796781926847879900",
+              "attributes": [
+                {
+                  "key": "gen_ai.operation.name",
+                  "value": {
+                    "stringValue": "invoke_agent"
+                  }
+                },
+                {
+                  "key": "gen_ai.agent.name",
+                  "value": {
+                    "stringValue": "freightiq"
+                  }
+                }
+              ],
+              "status": {
+                "code": 0
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

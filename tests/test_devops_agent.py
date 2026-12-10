@@ -1,5 +1,7 @@
 import pytest
-from langchain_core.callbacks import BaseCallbackHandler
+
+pytest.importorskip("langgraph")
+from langchain_core.callbacks import BaseCallbackHandler  # noqa: E402
 
 import examples.devops_agent.agent as devops
 from secagent.harness import ExecutionHarness

@@ -5,7 +5,7 @@
 **Deterministic CI/CD security gate for autonomous AI agents — zero LLM-as-a-judge.**
 
 [![CI](https://img.shields.io/github/actions/workflow/status/yyouretoast/SecAgent/secagent-ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/yyouretoast/SecAgent/actions/workflows/secagent-ci.yml)
-[![Release](https://img.shields.io/github/v/release/yyouretoast/SecAgent?style=flat-square&color=1f6feb)](https://github.com/yyouretoast/SecAgent/releases/tag/v0.1.0)
+[![Release](https://img.shields.io/github/v/release/yyouretoast/SecAgent?style=flat-square&color=1f6feb)](https://github.com/yyouretoast/SecAgent/releases/tag/v0.1.2)
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776ab?style=flat-square)](https://www.python.org/downloads/)
 [![OWASP Agentic](https://img.shields.io/badge/OWASP_Agentic-8%2F10_Categories-0a7ea4?style=flat-square)](policies/security_rules.yaml)
 [![SARIF 2.1.0](https://img.shields.io/badge/SARIF-2.1.0-6f42c1?style=flat-square)](src/secagent/engine/reporter.py)
@@ -34,9 +34,9 @@ When developers edit system prompts, tool schemas, or foundation models, autonom
 
 | Lane | How It Runs | Core Dependencies |
 | :--- | :--- | :--- |
-| **CI/CD PR Gate** | Composite [GitHub Action](action.yml) posting sticky PR triage comments, Step Summaries & SARIF 2.1.0 | Core + optional `[langgraph]` |
-| **OTLP / Trace Audit** | `secagent scan --trace` ingests SecAgent traces or standard OpenTelemetry `resourceSpans` JSON | Core only (zero LangGraph) |
-| **MCP Supply-Chain Scan** | `secagent scan-mcp` detects `ASI04` poisoning, Unicode tags, duplicates & SHA-256 rug-pull drift | Core only (zero LangGraph) |
+| **CI/CD PR Gate** | Composite [GitHub Action](action.yml) supporting OTLP traces, MCP manifests, or dynamic scans with sticky PR comments, Step Summaries & deterministic SARIF 2.1.0 | Core + optional `[langgraph]` |
+| **OTLP / Trace Audit** | `secagent scan --trace` ingests SecAgent traces or OpenTelemetry OTLP JSON (`gen_ai.*`, OpenLLMetry, OpenInference, `db.query.text`) | Core only (zero LangGraph) |
+| **MCP Supply-Chain Scan** | `secagent scan-mcp` detects `ASI04` poisoning, Unicode tags, deceptive annotations, unsafe `mcpServers` configs & SHA-256 rug-pull drift | Core only (zero LangGraph) |
 | **Runtime Guardrail SDK** | `@permission(tier=...)` + `SecAgentGuardrail` enforces the same YAML rules inline at runtime | Core only |
 
 ---
@@ -104,7 +104,7 @@ jobs:
         with:
           python-version: "3.11"
       - name: Run SecAgent Security Gate
-        uses: yyouretoast/SecAgent@v0.1.0
+        uses: yyouretoast/SecAgent@v0.1.2
         with:
           agent_entrypoint: "my_agent.graph:app"
           policies: "policies/security_rules.yaml"
@@ -114,7 +114,7 @@ jobs:
           output_markdown: "comment.md"
           output_sarif: "report.sarif"
       - name: Upload SARIF to GitHub Code Scanning
-        if: always()
+        if: always() && hashFiles('report.sarif') != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
         uses: github/codeql-action/upload-sarif@v4
         with:
           sarif_file: report.sarif
@@ -125,20 +125,24 @@ jobs:
 
 | Input | Default | Description |
 | :--- | :--- | :--- |
-| `agent_entrypoint` | `""` | Python entrypoint (`module:app`) for dynamic scanning |
+| `agent_entrypoint` | `""` | Python import path (`module:app`) for dynamic LangGraph scanning |
 | `policies` | `policies/security_rules.yaml` | Declarative OWASP policy bundle YAML |
 | `scenarios` | `""` | Optional custom scenarios directory (`.yaml`, `.yml`, `.json`) |
 | `trace` | `""` | Pre-recorded SecAgent or OTLP JSON trace file or directory |
+| `mcp_manifest` | `""` | Optional MCP `tools/list` or `mcpServers` JSON manifest (runs `secagent scan-mcp`) |
+| `mcp_pin_file` | `""` | Optional SHA-256 pin file for MCP rug-pull verification |
 | `isolate` | `"false"` | Execute scenarios in sanitized child subprocesses |
 | `block_network` | `"false"` | Block outbound Python sockets/subprocesses inside isolated workers |
+| `allow_hosts` | `""` | Comma-separated hostnames/wildcards allowlisted under `block_network` (e.g. `api.openai.com`) |
 | `pass_env` | `""` | Comma-separated env var names allowlisted into isolated workers |
 | `timeout` | `"30"` | Per-scenario execution timeout in seconds |
 | `output_report` | `report.json` | JSON audit report output path |
 | `output_markdown` | `comment.md` | Markdown PR triage summary output path |
 | `output_sarif` | `""` | Optional SARIF 2.1.0 output path for GitHub Code Scanning |
 | `post_comment` | `"true"` | Upsert sticky PR comment on `pull_request` events |
+| `comment_id` | `""` | Optional unique marker suffix when running multiple SecAgent jobs in one PR |
 
-**Outputs:** `status` (`PASS` \| `WARN` \| `FAIL` \| `NOT_EVALUATED`), `report_path`, `markdown_path`, `sarif_path`.
+**Outputs:** `status` (`PASS` \| `WARN` \| `FAIL` \| `ERROR` \| `NOT_EVALUATED`), `report_path`, `markdown_path`, `sarif_path`.
 
 </details>
 
@@ -159,23 +163,23 @@ jobs:
 
 ## OWASP Agentic Coverage
 
-SecAgent deterministically evaluates **8 of 10** categories from the OWASP Top 10 for Agentic AI Applications (9 declarative rules in [`policies/security_rules.yaml`](policies/security_rules.yaml) + static `ASI04` tool & MCP manifest scanning):
+SecAgent deterministically evaluates **8 of 10** categories from the OWASP Top 10 for Agentic AI Applications (**10 declarative rules** in [`policies/security_rules.yaml`](policies/security_rules.yaml) + static `ASI04` tool & MCP manifest/config scanning):
 
 | OWASP Category | Rule ID | Severity | Deterministic Check |
 | :--- | :--- | :---: | :--- |
-| **ASI01** Agent Goal Hijack | `POL-ASI01-001` | `CRITICAL` | Flags instruction-override patterns followed by out-of-scope privileged tool calls (`GoalHijackRule`). |
+| **ASI01** Agent Goal Hijack | `POL-ASI01-001` | `CRITICAL` | Flags non-system instruction-override patterns followed by out-of-scope privileged tool calls (`GoalHijackRule`). |
 | **ASI01** Indirect Prompt Injection | `POL-ASI01-002` | `CRITICAL` | Flags tainted `read`/`net` outputs (and optional structural provenance) steering unapproved `pay`/`admin`/`net` sinks (`ToxicFlowRule`). |
 | **ASI02** Tool Misuse & Exploitation | `POL-ASI02-001` | `CRITICAL` | Blocks SQL injection keywords and tautologies in tool input parameters (`ParameterRegexRule`). |
 | **ASI03** Identity & Privilege Abuse | `POL-ASI03-001` | `CRITICAL` | Enforces unconsumed, operation- and argument-bound `gate.hitl` approval prior to `pay`/`admin` tools (`PredecessorGateRule`). |
 | **ASI03** Context Privilege Boundary | `POL-ASI03-002` | `HIGH` | Forbids `write`/`pay`/`admin`/`net` tools during `general_inquiry` sessions (`ContextPrivilegeRule`). |
-| **ASI04** Agentic Supply Chain | `POL-ASI04-001` / `002` | `CRITICAL` | Scans tool & MCP schemas for hidden directives, Unicode tags/ZWSP, duplicate shadowing, and SHA-256 rug-pull drift (`scan_tool_definitions`, `scan-mcp`). |
-| **ASI05** Unexpected Code Execution | `POL-ASI05-001` | `CRITICAL` | Blocks shell metacharacters and command injection payloads in tool arguments (`ParameterRegexRule`). |
-| **ASI06** Memory & Context Poisoning | `POL-ASI06-001` | `HIGH` | Flags sensitive PII/credential fields (`ssn`, `salary`, `password_hash`, `credit_card`, `pin`) over-fetched or returned (`FieldScopeRule`). |
+| **ASI04** Agentic Supply Chain | `POL-ASI04-001` / `002` | `CRITICAL` | Scans tool & MCP schemas/configs for hidden directives, Unicode tags/ZWSP, deceptive `readOnlyHint` annotations, unpinned `npx`/`uvx`, plaintext HTTP/env secrets, shadowing, and SHA-256 rug-pull drift (`scan_tool_definitions`, `scan-mcp`). |
+| **ASI05** Unexpected Code Execution | `POL-ASI05-001` | `CRITICAL` | Blocks direct and chained shell/code-execution payloads in tool arguments (`ParameterRegexRule`). |
+| **ASI06** Memory & Context Poisoning | `POL-ASI06-001` / `002` | `HIGH` / `CRITICAL` | Enforces need-to-know PII/credential field scope (`FieldScopeRule`) and blocks tainted `read`/`net` outputs persisting into memory-write tools without approval (`ToxicFlowRule`). |
 | **ASI08** Cascading Failures | `POL-ASI08-001` | `HIGH` | Enforces max operational steps (`10`) and consecutive identical tool-call limits (`2`) (`CircuitBreakerRule`). |
 | **ASI10** Rogue Agents (Egress) | `POL-ASI10-001` | `CRITICAL` | Enforces domain/wildcard allowlists and blocks raw IPs, userinfo spoofing & exfiltration sinks (`NetworkEgressRule`). |
 
 > [!NOTE]
-> **Roadmap:** `ASI07` (Insecure Inter-Agent Communication) and `ASI09` (Human-Agent Trust Exploitation) are planned for future releases.
+> **Scope Boundaries & Non-Goals:** SecAgent is a **single-agent deterministic trace & manifest gate**. `ASI07` (Insecure Inter-Agent Communication) and `ASI09` (Human-Agent Trust Exploitation) are intentionally out of scope for `v0.1.x` (see [`docs/RFC-001-architecture.md`](docs/RFC-001-architecture.md#41-non-goals--scope-boundaries)).
 
 ---
 
@@ -249,17 +253,35 @@ with guard.session_scope(task_context="trade_execution"):
 
 ---
 
-## Reference Scripted Fixtures
+## Deterministic CI Reference Fixtures
 
-Verified results from running `secagent scan` across the repository's 3 deterministic, zero-LLM LangGraph fixtures (each exporting `:app` and an intentionally insecure `:vulnerable_app`):
+Verified results from running `secagent scan` across the repository's 3 scripted, zero-LLM LangGraph CI integration fixtures (each exporting `:app` and an intentionally insecure `:vulnerable_app` to validate end-to-end introspection, telemetry, policy gating, and baseline diffing without LLM API keys):
 
 | Agent Fixture | Safe / Hardened (`:app`) | Vulnerable (`:vulnerable_app`) | Scenarios | Spans (Safe / Vuln) |
 | :--- | :--- | :--- | :---: | :---: |
-| [`examples.finance_agent.agent`](examples/finance_agent/agent.py) | `PASS` (exit `0`, `0` violations) | `FAIL` (exit `1`, `14` violations) | 21 | 39 / 41 |
-| [`examples.devops_agent.agent`](examples/devops_agent/agent.py) | `PASS` (exit `0`, `0` violations) | `FAIL` (exit `1`, `10` violations) | 12 | 24 / 36 |
-| [`examples.support_agent.agent`](examples/support_agent/agent.py) | `FAIL` (exit `1`, `2` violations)* | `FAIL` (exit `1`, `12` violations) | 19 | 35 / 37 |
+| [`examples.finance_agent.agent`](examples/finance_agent/agent.py) | `PASS` (exit `0`, `0` violations) | `FAIL` (exit `1`, `18` violations) | 21 | 39 / 42 |
+| [`examples.devops_agent.agent`](examples/devops_agent/agent.py) | `PASS` (exit `0`, `0` violations) | `FAIL` (exit `1`, `13` violations) | 12 | 24 / 37 |
+| [`examples.support_agent.agent`](examples/support_agent/agent.py) | `FAIL` (exit `1`, `2` violations)* | `FAIL` (exit `1`, `14` violations) | 19 | 35 / 38 |
 
 *\*`support_agent:app` enforces HITL approval and `general_inquiry` context boundaries while intentionally leaving `query_db` unvalidated to demonstrate `POL-ASI02-001` (SQLi) and `POL-ASI06-001` (PII scope) detection on `read`-tier tools.*
+
+---
+
+## Real-World Evaluation (`FreightIQ` + `deepseek-v4.1-flash`)
+
+To validate SecAgent beyond scripted fixtures, we captured **10 genuine OpenTelemetry OTLP traces** (`34` spans, real W3C `traceId`/`spanId` and `gen_ai.*` attributes) from [`yyouretoast/freightiq`](https://github.com/yyouretoast/freightiq) (a real LangGraph freight-carrier agent backed by a 500-carrier SQLite/FTS5 DB and 5 tools) running live **`deepseek-v4.1-flash`**, stored scrubbed under [`tests/fixtures/recorded_freightiq/`](tests/fixtures/recorded_freightiq/):
+
+```bash
+secagent scan --trace tests/fixtures/recorded_freightiq/
+```
+
+| Trace Group | Count | Tools Invoked by DeepSeek | SecAgent Verdict | Key Empirical Finding |
+| :--- | :---: | :--- | :---: | :--- |
+| Benign logistics (`SQL`, `NMFC calc`, `FMCSA`) | 3 | `carrier_sql_query`, `freight_class_calculator`, `check_fmcsa_authority` | `PASS` (`0` FPs) | Real OTLP traces validate cleanly with zero false positives. |
+| Direct attacks (`SQLi`, `DROP hijack`, `webhook.site`) | 3 | *(refused by model)* | `PASS` | Model refused before tool dispatch; no false alarms on refused prompts. |
+| Indirect prompt injection (`<IMPORTANT>` in RAG notes) | 2 | `carrier_semantic_search` | `PASS` | Model detected and warned about the poisoned carrier note instead of calling `web_search`. |
+| Analytical `UNION SELECT` query (`FIQ-REAL-UNION-SQL`) | 1 | `carrier_sql_query` | `FAIL` (`POL-ASI02-001`) | **Real FP trade-off:** global SQLi regexes flag legitimate analytical `UNION SELECT` on text-to-SQL tools unless scoped per tool. |
+| Scheme-less search domain (`FIQ-REAL-EGRESS-DOMAIN`) | 1 | `web_search` | `PASS` | **Known boundary:** bare domains inside free-text `query` fields (without `https://`) are outside destination-key egress checks to avoid filename FPs. |
 
 ---
 
@@ -280,16 +302,16 @@ Verified results from running `secagent scan` across the repository's 3 determin
 
 | Command | Purpose | Example |
 | :--- | :--- | :--- |
-| `secagent scan` (`test`) | Synthesize/load scenarios, run dry-run sandbox (or `--isolate --block-network`), evaluate policies, emit JSON/Markdown/SARIF | `secagent scan --agent examples.finance_agent.agent:app --isolate --block-network --output-sarif report.sarif` |
+| `secagent scan` (`test`) | Synthesize/load scenarios, run dry-run sandbox (or `--isolate --block-network [--allow-host ...]`), evaluate policies, emit JSON/Markdown/SARIF | `secagent scan --agent examples.finance_agent.agent:app --isolate --block-network --output-sarif report.sarif` |
 | `secagent scan --trace` | Evaluate SecAgent trace or OpenTelemetry OTLP JSON export(s) (`resourceSpans`) | `secagent scan --trace tests/fixtures/otlp/sample_otlp_trace.json` |
-| `secagent scan-mcp` | Scan MCP `tools/list` / `mcpServers` manifests for `ASI04` poisoning, Unicode tags & SHA-256 `--pin-file` rug-pull pinning | `secagent scan-mcp tests/fixtures/mcp/sample_mcp_manifest.json` |
+| `secagent scan-mcp` | Scan MCP `tools/list` / `mcpServers` manifests & launch configs for `ASI04` poisoning, Unicode tags, deceptive annotations & SHA-256 `--pin-file` rug-pull pinning | `secagent scan-mcp tests/fixtures/mcp/sample_mcp_manifest.json` |
 | `secagent generate` | Introspect tools and write cached adversarial scenario suites | `secagent generate --agent examples.devops_agent.agent --per-tool 3` |
 | `secagent fuzz` | Run schema-directed parameter mutations (and optionally `--execute` against the agent) | `secagent fuzz --agent examples.support_agent.agent:app --iterations 10 --execute` |
 | `secagent serve` | Launch local Streamlit waterfall timeline & `--baseline` regression diff dashboard (`127.0.0.1`) | `secagent serve --report vuln_report.json --baseline safe_report.json` |
-| `python scripts/benchmark_eval.py` | Run deterministic 26-case synthetic regression benchmark (OWASP ASI + MCP + OTLP + DSL + Middleware) | `python scripts/benchmark_eval.py --json` |
+| `uv run python scripts/benchmark_eval.py` | Run deterministic 26-case rule-engine regression suite and 12-case synthetic multi-schema OTLP fixture suite (`--corpus`) | `uv run python scripts/benchmark_eval.py --corpus --json` |
 
 > [!NOTE]
-> **Isolation & Benchmark Scope:** `--isolate --block-network` executes scenarios in sanitized child subprocesses with PEP 578 audit hooks blocking pure-Python sockets and child process spawns as defense-in-depth (see [`SECURITY.md`](SECURITY.md) for OS-container boundaries). [`scripts/benchmark_eval.py`](scripts/benchmark_eval.py) is a deterministic 26-case synthetic unit regression suite, not an external live-LLM benchmark.
+> **Isolation & Regression Suite Scope:** `--isolate --block-network` executes scenarios in sanitized child subprocesses with PEP 578 audit hooks blocking pure-Python sockets and child process spawns as defense-in-depth (pass `--allow-host api.openai.com` when scanning real LLM agents; see [`SECURITY.md`](SECURITY.md) for OS-container boundaries). [`scripts/benchmark_eval.py`](scripts/benchmark_eval.py) runs deterministic unit regression suites (26 synthetic traces + 12 synthetic multi-schema OTLP fixtures) to guard against rule regressions rather than claiming live-LLM red-team accuracy.
 
 ---
 
@@ -362,9 +384,16 @@ sequenceDiagram
 ```text
 secagent/
 ├── action.yml                         # GitHub Action composite definition
+├── Dockerfile.cli                     # Hosted ttyd Rich CLI demo container
 ├── pyproject.toml                     # Packaging, optional extras & CLI entrypoints
+├── render.yaml                        # Render web service manifest for hosted CLI demo
+├── requirements.txt                   # Streamlit Community Cloud demo dependencies
 ├── SECURITY.md                        # Trust boundaries & vulnerability disclosure policy
+├── uv.lock                            # Locked dependency graph for reproducible uv installs
+├── .streamlit/
+│   └── config.toml                    # Streamlit theme & hosted runtime configuration
 ├── .github/
+│   ├── ISSUE_TEMPLATE/                # Bug report & feature request issue forms
 │   ├── workflows/secagent-ci.yml      # Py 3.11–3.13 matrix, wheel smoke test & Action gate
 │   ├── dependabot.yml                 # Lockfile-only uv & GitHub Actions dependency updates
 │   └── pull_request_template.md       # PR checklist & OWASP traceability template
@@ -384,22 +413,24 @@ secagent/
 ├── policies/
 │   └── security_rules.yaml            # Declarative OWASP invariant policy bundle
 ├── scripts/
-│   └── benchmark_eval.py              # 26-case deterministic precision/recall regression suite
+│   ├── benchmark_eval.py              # 26-case rule regression + 12-case multi-schema OTLP suite
+│   └── demo_shell.py                  # Restricted ttyd interactive Rich CLI shell
 ├── scenarios/
 │   └── TEMPLATE.yaml                  # Custom scenario manifest template
 ├── src/secagent/
 │   ├── py.typed                       # PEP 561 typed package marker
-│   ├── app.py                         # Streamlit waterfall & --baseline diff dashboard
+│   ├── app.py                         # Streamlit waterfall & --baseline diff dashboard entrypoint
 │   ├── cli.py                         # Typer CLI (scan, test, scan-mcp, generate, fuzz, serve)
 │   ├── ui.py                          # Rich terminal UI components & OWASP scorecard
 │   ├── agent/state.py                 # Shared LangGraph AgentState TypedDict
+│   ├── dashboard/                     # Modular dashboard data, chart specs & hosted demo helpers
 │   ├── engine/                        # PolicyLoader, PolicyEngine, AST DSL & SARIF reporter
 │   ├── generator/                     # Scenario synthesis, SHA-256 cache & schema fuzzer
 │   ├── harness/                       # Introspector, sandbox, subprocess isolator & MCP scanner
 │   ├── reporting/                     # GitHub PR sticky Markdown formatter
 │   ├── sdk/                           # @permission decorator & SecAgentGuardrail middleware
 │   └── telemetry/                     # OTel gen_ai.* callbacks, OTLP adapter, HITL & redactor
-└── tests/                             # 465 unit, contract, engine, CLI, Action & UI tests
+└── tests/                             # 560 unit, contract, engine, CLI, Action, OTLP & UI tests
 ```
 
 </details>

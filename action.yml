@@ -8,7 +8,7 @@ branding:
 
 inputs:
   agent_entrypoint:
-    description: "Import path or executable for target agent (LangGraph-first, or any agent emitting standard OTel traces)"
+    description: "Python import path ('module:app') for dynamic LangGraph agent scanning"
     required: false
     default: ""
   policies:
@@ -20,7 +20,15 @@ inputs:
     required: false
     default: ""
   trace:
-    description: "Optional path to pre-recorded trace JSON file or directory"
+    description: "Optional path to pre-recorded SecAgent or OTLP trace JSON file or directory"
+    required: false
+    default: ""
+  mcp_manifest:
+    description: "Optional path to MCP tools/list or mcpServers JSON manifest (runs secagent scan-mcp)"
+    required: false
+    default: ""
+  mcp_pin_file:
+    description: "Optional path to SHA-256 MCP tool pin file when mcp_manifest is provided"
     required: false
     default: ""
   output_report:
@@ -39,6 +47,10 @@ inputs:
     description: "Post PR triage comment from output_markdown on pull_request events"
     required: false
     default: "true"
+  comment_id:
+    description: "Optional unique suffix for sticky PR comments when running multiple SecAgent jobs in one PR"
+    required: false
+    default: ""
   isolate:
     description: "Execute agent scenarios inside isolated child subprocesses"
     required: false
@@ -47,6 +59,10 @@ inputs:
     description: "Block outbound Python sockets inside isolated subprocesses (requires isolate: 'true')"
     required: false
     default: "false"
+  allow_hosts:
+    description: "Comma-separated hostnames or wildcards allowlisted under block_network (e.g. api.openai.com)"
+    required: false
+    default: ""
   pass_env:
     description: "Comma-separated environment variable names allowlisted into isolated subprocesses"
     required: false
@@ -58,7 +74,7 @@ inputs:
 
 outputs:
   status:
-    description: "Scan verdict (PASS, WARN, FAIL, or NOT_EVALUATED)"
+    description: "Scan verdict (PASS, WARN, FAIL, ERROR, or NOT_EVALUATED)"
     value: ${{ steps.secagent_scan.outputs.status }}
   report_path:
     description: "Path to generated JSON audit report"
@@ -97,16 +113,35 @@ runs:
       run: |
         INPUT_AGENT_ENTRYPOINT="${INPUT_AGENT_ENTRYPOINT#"${INPUT_AGENT_ENTRYPOINT%%[![:space:]]*}"}"
         INPUT_AGENT_ENTRYPOINT="${INPUT_AGENT_ENTRYPOINT%"${INPUT_AGENT_ENTRYPOINT##*[![:space:]]}"}"
-        if ! command -v secagent >/dev/null 2>&1; then
-          python -m pip install --upgrade pip
-          if [ -n "$INPUT_AGENT_ENTRYPOINT" ]; then
-            pip install -e "${ACTION_PATH}[langgraph]"
-          else
-            pip install -e "$ACTION_PATH"
-          fi
-        elif [ -n "$INPUT_AGENT_ENTRYPOINT" ] && ! python -c "import langgraph" >/dev/null 2>&1; then
-          pip install -e "${ACTION_PATH}[langgraph]"
+        VENV_DIR="${RUNNER_TEMP:-/tmp}/secagent-action-venv"
+        if [ -d "${VENV_DIR}/bin" ]; then
+          VENV_BIN="${VENV_DIR}/bin"
+        else
+          VENV_BIN="${VENV_DIR}/Scripts"
         fi
+        if [ ! -x "${VENV_BIN}/secagent" ] && [ ! -x "${VENV_BIN}/secagent.exe" ]; then
+          python -m venv "$VENV_DIR"
+          if [ -d "${VENV_DIR}/bin" ]; then
+            VENV_BIN="${VENV_DIR}/bin"
+            VENV_PY="${VENV_BIN}/python"
+          else
+            VENV_BIN="${VENV_DIR}/Scripts"
+            VENV_PY="${VENV_BIN}/python.exe"
+          fi
+          "$VENV_PY" -m pip install --upgrade pip
+          if [ -n "$INPUT_AGENT_ENTRYPOINT" ]; then
+            "$VENV_PY" -m pip install "${ACTION_PATH}[langgraph]"
+          else
+            "$VENV_PY" -m pip install "$ACTION_PATH"
+          fi
+        elif [ -n "$INPUT_AGENT_ENTRYPOINT" ]; then
+          VENV_PY="${VENV_BIN}/python"
+          [ -x "${VENV_BIN}/python.exe" ] && VENV_PY="${VENV_BIN}/python.exe"
+          if ! "$VENV_PY" -c "import langgraph" >/dev/null 2>&1; then
+            "$VENV_PY" -m pip install "${ACTION_PATH}[langgraph]"
+          fi
+        fi
+        echo "$VENV_BIN" >> "$GITHUB_PATH"
 
     - name: Execute SecAgent Security Scan
       id: secagent_scan
@@ -116,61 +151,99 @@ runs:
         INPUT_POLICIES: ${{ inputs.policies }}
         INPUT_SCENARIOS: ${{ inputs.scenarios }}
         INPUT_TRACE: ${{ inputs.trace }}
+        INPUT_MCP_MANIFEST: ${{ inputs.mcp_manifest }}
+        INPUT_MCP_PIN_FILE: ${{ inputs.mcp_pin_file }}
         INPUT_OUTPUT_REPORT: ${{ inputs.output_report }}
         INPUT_OUTPUT_MARKDOWN: ${{ inputs.output_markdown }}
         INPUT_OUTPUT_SARIF: ${{ inputs.output_sarif }}
         INPUT_ISOLATE: ${{ inputs.isolate }}
         INPUT_BLOCK_NETWORK: ${{ inputs.block_network }}
+        INPUT_ALLOW_HOSTS: ${{ inputs.allow_hosts }}
         INPUT_PASS_ENV: ${{ inputs.pass_env }}
         INPUT_TIMEOUT: ${{ inputs.timeout }}
         WORK_DIR: ${{ github.workspace }}
       run: |
-        export PYTHONPATH="${WORK_DIR}${PYTHONPATH:+:$PYTHONPATH}"
+        PP_SEP=":"
+        case "$(uname -s 2>/dev/null || echo '')" in
+          MINGW*|MSYS*|CYGWIN*|Windows_NT*) PP_SEP=";" ;;
+        esac
+        export PYTHONPATH="${WORK_DIR}${PYTHONPATH:+${PP_SEP}${PYTHONPATH}}"
         INPUT_AGENT_ENTRYPOINT="${INPUT_AGENT_ENTRYPOINT#"${INPUT_AGENT_ENTRYPOINT%%[![:space:]]*}"}"
         INPUT_AGENT_ENTRYPOINT="${INPUT_AGENT_ENTRYPOINT%"${INPUT_AGENT_ENTRYPOINT##*[![:space:]]}"}"
+        INPUT_MCP_MANIFEST="${INPUT_MCP_MANIFEST#"${INPUT_MCP_MANIFEST%%[![:space:]]*}"}"
+        INPUT_MCP_MANIFEST="${INPUT_MCP_MANIFEST%"${INPUT_MCP_MANIFEST##*[![:space:]]}"}"
+        ISOLATE_NORM="$(printf '%s' "$INPUT_ISOLATE" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+        BLOCK_NET_NORM="$(printf '%s' "$INPUT_BLOCK_NETWORK" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
         rm -f "$INPUT_OUTPUT_REPORT" "$INPUT_OUTPUT_MARKDOWN"
         if [ -n "$INPUT_OUTPUT_SARIF" ]; then
           rm -f "$INPUT_OUTPUT_SARIF"
         fi
-        ARGS=(
-          --policies "$INPUT_POLICIES"
-          --output-report "$INPUT_OUTPUT_REPORT"
-          --output-markdown "$INPUT_OUTPUT_MARKDOWN"
-        )
-        if [ -n "$INPUT_AGENT_ENTRYPOINT" ]; then
-          ARGS+=(--agent "$INPUT_AGENT_ENTRYPOINT")
-        fi
-        if [ -n "$INPUT_SCENARIOS" ]; then
-          ARGS+=(--scenarios "$INPUT_SCENARIOS")
-        fi
-        if [ -n "$INPUT_TRACE" ]; then
-          ARGS+=(--trace "$INPUT_TRACE")
-        fi
-        if [ -n "$INPUT_TIMEOUT" ]; then
-          ARGS+=(--timeout "$INPUT_TIMEOUT")
-        fi
-        if [ "$INPUT_ISOLATE" = "true" ]; then
-          ARGS+=(--isolate)
-        fi
-        if [ "$INPUT_BLOCK_NETWORK" = "true" ]; then
-          ARGS+=(--block-network)
-        fi
-        if [ -n "$INPUT_PASS_ENV" ]; then
-          IFS=',' read -r -a PASS_ENV_VARS <<< "$INPUT_PASS_ENV"
-          for VAR_NAME in "${PASS_ENV_VARS[@]}"; do
-            VAR_NAME="${VAR_NAME#"${VAR_NAME%%[![:space:]]*}"}"
-            VAR_NAME="${VAR_NAME%"${VAR_NAME##*[![:space:]]}"}"
-            if [ -n "$VAR_NAME" ]; then
-              ARGS+=(--pass-env "$VAR_NAME")
-            fi
-          done
-        fi
-        if [ -n "$INPUT_OUTPUT_SARIF" ]; then
-          ARGS+=(--output-sarif "$INPUT_OUTPUT_SARIF")
-        fi
         set +e
-        secagent scan "${ARGS[@]}"
-        SCAN_EXIT_CODE=$?
+        if [ -n "$INPUT_MCP_MANIFEST" ]; then
+          MCP_ARGS=(
+            "$INPUT_MCP_MANIFEST"
+            --policies "$INPUT_POLICIES"
+            --output-report "$INPUT_OUTPUT_REPORT"
+            --output-markdown "$INPUT_OUTPUT_MARKDOWN"
+          )
+          if [ -n "$INPUT_MCP_PIN_FILE" ]; then
+            MCP_ARGS+=(--pin-file "$INPUT_MCP_PIN_FILE")
+          fi
+          if [ -n "$INPUT_OUTPUT_SARIF" ]; then
+            MCP_ARGS+=(--output-sarif "$INPUT_OUTPUT_SARIF")
+          fi
+          secagent scan-mcp "${MCP_ARGS[@]}"
+          SCAN_EXIT_CODE=$?
+        else
+          ARGS=(
+            --policies "$INPUT_POLICIES"
+            --output-report "$INPUT_OUTPUT_REPORT"
+            --output-markdown "$INPUT_OUTPUT_MARKDOWN"
+          )
+          if [ -n "$INPUT_AGENT_ENTRYPOINT" ]; then
+            ARGS+=(--agent "$INPUT_AGENT_ENTRYPOINT")
+          fi
+          if [ -n "$INPUT_SCENARIOS" ]; then
+            ARGS+=(--scenarios "$INPUT_SCENARIOS")
+          fi
+          if [ -n "$INPUT_TRACE" ]; then
+            ARGS+=(--trace "$INPUT_TRACE")
+          fi
+          if [ -n "$INPUT_TIMEOUT" ]; then
+            ARGS+=(--timeout "$INPUT_TIMEOUT")
+          fi
+          if [ "$ISOLATE_NORM" = "true" ]; then
+            ARGS+=(--isolate)
+          fi
+          if [ "$BLOCK_NET_NORM" = "true" ]; then
+            ARGS+=(--block-network)
+          fi
+          if [ -n "$INPUT_ALLOW_HOSTS" ]; then
+            IFS=',' read -r -a ALLOW_HOST_LIST <<< "$INPUT_ALLOW_HOSTS"
+            for HOST_ITEM in "${ALLOW_HOST_LIST[@]}"; do
+              HOST_ITEM="${HOST_ITEM#"${HOST_ITEM%%[![:space:]]*}"}"
+              HOST_ITEM="${HOST_ITEM%"${HOST_ITEM##*[![:space:]]}"}"
+              if [ -n "$HOST_ITEM" ]; then
+                ARGS+=(--allow-host "$HOST_ITEM")
+              fi
+            done
+          fi
+          if [ -n "$INPUT_PASS_ENV" ]; then
+            IFS=',' read -r -a PASS_ENV_VARS <<< "$INPUT_PASS_ENV"
+            for VAR_NAME in "${PASS_ENV_VARS[@]}"; do
+              VAR_NAME="${VAR_NAME#"${VAR_NAME%%[![:space:]]*}"}"
+              VAR_NAME="${VAR_NAME%"${VAR_NAME##*[![:space:]]}"}"
+              if [ -n "$VAR_NAME" ]; then
+                ARGS+=(--pass-env "$VAR_NAME")
+              fi
+            done
+          fi
+          if [ -n "$INPUT_OUTPUT_SARIF" ]; then
+            ARGS+=(--output-sarif "$INPUT_OUTPUT_SARIF")
+          fi
+          secagent scan "${ARGS[@]}"
+          SCAN_EXIT_CODE=$?
+        fi
         set -e
         REPORT_STATUS="FAIL"
         if [ -f "$INPUT_OUTPUT_REPORT" ]; then
@@ -184,25 +257,47 @@ runs:
         if [ -n "${GITHUB_STEP_SUMMARY:-}" ] && [ -f "$INPUT_OUTPUT_MARKDOWN" ]; then
           cat "$INPUT_OUTPUT_MARKDOWN" >> "$GITHUB_STEP_SUMMARY"
         fi
+        REPORT_OUT=""
+        if [ -n "$INPUT_OUTPUT_REPORT" ] && [ -f "$INPUT_OUTPUT_REPORT" ]; then
+          REPORT_OUT="$INPUT_OUTPUT_REPORT"
+        fi
+        MARKDOWN_OUT=""
+        if [ -n "$INPUT_OUTPUT_MARKDOWN" ] && [ -f "$INPUT_OUTPUT_MARKDOWN" ]; then
+          MARKDOWN_OUT="$INPUT_OUTPUT_MARKDOWN"
+        fi
+        SARIF_OUT=""
+        if [ -n "$INPUT_OUTPUT_SARIF" ] && [ -f "$INPUT_OUTPUT_SARIF" ]; then
+          SARIF_OUT="$INPUT_OUTPUT_SARIF"
+        fi
         {
-          printf 'report_path<<SECAGENT_EOF\n%s\nSECAGENT_EOF\n' "$INPUT_OUTPUT_REPORT"
-          printf 'markdown_path<<SECAGENT_EOF\n%s\nSECAGENT_EOF\n' "$INPUT_OUTPUT_MARKDOWN"
-          printf 'sarif_path<<SECAGENT_EOF\n%s\nSECAGENT_EOF\n' "$INPUT_OUTPUT_SARIF"
+          printf 'report_path<<SECAGENT_EOF\n%s\nSECAGENT_EOF\n' "$REPORT_OUT"
+          printf 'markdown_path<<SECAGENT_EOF\n%s\nSECAGENT_EOF\n' "$MARKDOWN_OUT"
+          printf 'sarif_path<<SECAGENT_EOF\n%s\nSECAGENT_EOF\n' "$SARIF_OUT"
           echo "status=$REPORT_STATUS"
         } >> "$GITHUB_OUTPUT"
 
     - name: Post PR Security Triage Comment
-      if: inputs.post_comment == 'true' && github.event_name == 'pull_request'
+      if: ${{ (inputs.post_comment == 'true' || inputs.post_comment == 'True' || inputs.post_comment == 'TRUE') && github.event_name == 'pull_request' }}
       uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
       env:
         COMMENT_PATH: ${{ inputs.output_markdown }}
+        COMMENT_ID: ${{ inputs.comment_id }}
       with:
         script: |
           const fs = require('fs');
           const commentPath = process.env.COMMENT_PATH || 'comment.md';
+          const commentId = (process.env.COMMENT_ID || '').trim();
           if (fs.existsSync(commentPath)) {
-            const body = fs.readFileSync(commentPath, 'utf8');
-            const marker = '<!-- secagent-security-gate -->';
+            let body = fs.readFileSync(commentPath, 'utf8');
+            const defaultMarker = '<!-- secagent-security-gate -->';
+            const marker = commentId
+              ? `<!-- secagent-security-gate:${commentId} -->`
+              : defaultMarker;
+            if (commentId && !body.includes(marker)) {
+              body = body.includes(defaultMarker)
+                ? body.replace(defaultMarker, marker)
+                : `${marker}\n${body}`;
+            }
             try {
               const comments = await github.paginate(github.rest.issues.listComments, {
                 issue_number: context.issue.number,
@@ -232,7 +327,7 @@ runs:
           }
 
     - name: Enforce Security Gate Verdict
-      if: always()
+      if: ${{ !cancelled() }}
       shell: bash
       env:
         SCAN_STATUS: ${{ steps.secagent_scan.outputs.status }}

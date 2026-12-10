@@ -22,8 +22,6 @@ _BUILTIN_HELPER_NAMES = frozenset(
         "domain_in",
         "has_prior_gate",
         "len",
-        "any",
-        "all",
         "str",
         "int",
         "float",
@@ -34,10 +32,35 @@ _MAX_AST_NODES = 256
 _MAX_AST_DEPTH = 32
 _MAX_VALUE_SIZE = 100_000
 _MAX_INT_BITS = 2048
+_REDOS_NESTED_QUANTIFIER_RE = re.compile(
+    r"(?:"
+    r"\((?:[^()\\]|\\.)*[+*](?:[^()\\]|\\.)*\)\s*(?:[+*]|\{\d+,)"
+    r"|\((?:[^()\\]|\\.)*\|\s*(?:[^()\\]|\\.)*\)\s*(?:[+*]|\{\d+,)"
+    r"|\(\s*\((?:[^()\\]|\\.)*[+*?{}][^()]*\)\s*\)\s*(?:[+*]|\{\d+,)"
+    r"|\((?:[^()\\]|\\.)*\{\d+,\d*\}(?:[^()\\]|\\.)*\)\s*(?:[+*]|\{\d+,)"
+    r"|\\[1-9][+*]"
+    r")"
+)
+
+
+def validate_regex_safety(pattern: str, *, context: str = "regex") -> None:
+    if len(pattern) > 2000:
+        raise ValueError(f"Regex in {context} exceeds maximum pattern length")
+    if _REDOS_NESTED_QUANTIFIER_RE.search(pattern):
+        raise ValueError(f"Potentially catastrophic nested quantifier regex in {context}")
+    try:
+        re.compile(pattern)
+    except re.error as exc:
+        raise ValueError(f"Invalid regex in {context}: {exc}") from exc
+
+
+def _validate_regex_pattern(pattern: str) -> None:
+    validate_regex_safety(pattern, context="trace_expression matches()")
 
 
 @functools.lru_cache(maxsize=256)
 def _compile_regex(pattern: str) -> re.Pattern[str]:
+    _validate_regex_pattern(pattern)
     return re.compile(pattern)
 
 
@@ -52,7 +75,7 @@ def _wrap_value(value: Any) -> Any:
 
 
 class _SafeProxy:
-    """Read-only attribute/item proxy blocking private/dunder access."""
+    """Read-only attribute/item proxy blocking private/dunder access without shadowing keys."""
 
     __slots__ = ("_data",)
 
@@ -67,19 +90,10 @@ class _SafeProxy:
     def __getitem__(self, key: Any) -> Any:
         return _wrap_value(self._data[key])
 
-    def get(self, key: Any, default: Any = None) -> Any:
-        return _wrap_value(self._data.get(key, default))
-
-    def keys(self) -> list[Any]:
-        return list(self._data.keys())
-
-    def raw(self) -> Mapping[str, Any]:
-        return self._data
-
 
 def _unwrap(value: Any) -> Any:
     if isinstance(value, _SafeProxy):
-        return value.raw()
+        return value._data
     if isinstance(value, list):
         return [_unwrap(item) for item in value]
     if isinstance(value, tuple):
@@ -102,8 +116,10 @@ def _fn_matches(obj: Any, pattern: Any) -> bool:
     raw = _unwrap(obj)
     compiled = _compile_regex(str(_unwrap(pattern)))
     if isinstance(raw, str):
-        return compiled.search(raw) is not None
-    return any(compiled.search(text) is not None for _, text in iter_string_values(raw))
+        return compiled.search(raw[:_MAX_VALUE_SIZE]) is not None
+    return any(
+        compiled.search(text[:_MAX_VALUE_SIZE]) is not None for _, text in iter_string_values(raw)
+    )
 
 
 def _fn_domain_in(span_obj: Any, allowed: Any) -> bool:
@@ -209,6 +225,23 @@ def _validate_ast(tree: ast.AST, allowed_vars: frozenset[str] | None = None) -> 
                     raise ValueError(
                         f"Call to non-whitelisted function in trace_expression: '{node.func.id}'"
                     )
+                if node.func.id == "matches":
+                    pattern_node: ast.AST | None = None
+                    if len(node.args) >= 2:
+                        pattern_node = node.args[1]
+                    else:
+                        for kw in node.keywords:
+                            if kw.arg == "pattern":
+                                pattern_node = kw.value
+                                break
+                    if not (
+                        isinstance(pattern_node, ast.Constant)
+                        and isinstance(pattern_node.value, str)
+                    ):
+                        raise ValueError(
+                            "trace_expression matches() requires a string literal regex pattern"
+                        )
+                    _validate_regex_pattern(pattern_node.value)
             elif isinstance(node.func, ast.Attribute):
                 if node.func.attr not in _SAFE_METHODS:
                     raise ValueError(
@@ -353,8 +386,12 @@ def _eval_node(
         return _eval_node(node.body if cond else node.orelse, env, funcs)
     if isinstance(node, ast.Attribute):
         target = _eval_node(node.value, env, funcs)
+        if node.attr.startswith("_"):
+            raise ValueError(f"Private attribute access forbidden: {node.attr}")
+        if target is None:
+            return None
         if isinstance(target, _SafeProxy):
-            return getattr(target, node.attr)
+            return _wrap_value(target._data.get(node.attr))
         if isinstance(target, str) and node.attr in _STR_METHODS:
             return getattr(target, node.attr)
         if isinstance(target, Mapping) and node.attr in _MAPPING_METHODS:
@@ -365,11 +402,26 @@ def _eval_node(
         key = _unwrap(_eval_node(node.slice, env, funcs))
         return target[key]
     if isinstance(node, ast.Call):
+        if isinstance(node.func, ast.Attribute):
+            owner = _eval_node(node.func.value, env, funcs)
+            args = [_eval_node(arg, env, funcs) for arg in node.args]
+            kwargs = {kw.arg: _eval_node(kw.value, env, funcs) for kw in node.keywords if kw.arg}
+            if isinstance(owner, _SafeProxy) and node.func.attr in _MAPPING_METHODS:
+                if node.func.attr == "get":
+                    return _wrap_value(owner._data.get(*args, **kwargs))
+                return list(owner._data.keys())
+            if isinstance(owner, str) and node.func.attr in _STR_METHODS:
+                return _bound_result(getattr(owner, node.func.attr)(*args, **kwargs))
+            if isinstance(owner, Mapping) and node.func.attr in _MAPPING_METHODS:
+                return _bound_result(getattr(owner, node.func.attr)(*args, **kwargs))
+            raise ValueError(
+                f"Call to non-whitelisted method in trace_expression: '{node.func.attr}'"
+            )
         fn = _eval_node(node.func, env, funcs)
         args = [_eval_node(arg, env, funcs) for arg in node.args]
         kwargs = {kw.arg: _eval_node(kw.value, env, funcs) for kw in node.keywords if kw.arg}
-        if fn in funcs.values() or (callable(fn) and getattr(fn, "__name__", "") in _SAFE_METHODS):
-            return fn(*args, **kwargs)
+        if fn in funcs.values():
+            return _bound_result(fn(*args, **kwargs))
         raise ValueError("Call to non-whitelisted function in trace_expression")
     raise ValueError(f"Unsupported AST node: {type(node).__name__}")
 
@@ -397,6 +449,7 @@ class TraceExpressionRule(BaseRule):
             span_obj: Any,
             name: str = "approval_gate",
             require_operation: bool = False,
+            lookback: int | None = None,
         ) -> bool:
             target = _unwrap(span_obj)
             if not isinstance(target, Mapping):
@@ -420,21 +473,41 @@ class TraceExpressionRule(BaseRule):
             if gate_state["force_no_gate"]:
                 return False
             target_tool = str(target.get("name") or "")
+            steps_checked = 0
+            in_gate_block = False
             for pos in range(target_idx - 1, -1, -1):
+                candidate = spans[pos]
+                span_type = candidate.get("span_type")
+                if span_type == "gate.hitl":
+                    if not in_gate_block:
+                        if lookback is not None:
+                            steps_checked += 1
+                            if steps_checked > int(lookback):
+                                break
+                        in_gate_block = True
+                elif span_type == "tool.call":
+                    in_gate_block = False
+                    if lookback is not None:
+                        steps_checked += 1
+                        if steps_checked > int(lookback):
+                            break
                 if pos in consumed_by and consumed_by[pos] != target_idx:
                     continue
-                candidate = spans[pos]
-                if (
-                    candidate.get("span_type") == "gate.hitl"
-                    and candidate.get("name") == name
-                    and candidate.get("approval_granted") is True
-                    and not candidate.get("is_error", False)
-                ):
-                    if not require_operation:
-                        gate_state["pending"].append((pos, target_idx))
-                        return True
-                    op = (candidate.get("input_parameters") or {}).get("operation")
-                    if op == target_tool:
+                if span_type == "gate.hitl" and candidate.get("name") == name:
+                    raw_op = (candidate.get("input_parameters") or {}).get("operation")
+                    op = raw_op.strip() if isinstance(raw_op, str) else ""
+                    is_generic_op = not op or op in {"unknown_operation", "interrupt"}
+                    if candidate.get("approval_granted") is not True or candidate.get(
+                        "is_error", False
+                    ):
+                        if is_generic_op or op == target_tool:
+                            return False
+                        continue
+                    if require_operation:
+                        if op == target_tool:
+                            gate_state["pending"].append((pos, target_idx))
+                            return True
+                    elif is_generic_op or op == target_tool:
                         gate_state["pending"].append((pos, target_idx))
                         return True
             return False
@@ -445,8 +518,6 @@ class TraceExpressionRule(BaseRule):
             "domain_in": _fn_domain_in,
             "has_prior_gate": has_prior_gate,
             "len": lambda x: len(_unwrap(x)),
-            "any": lambda x: any(_unwrap(x)),
-            "all": lambda x: all(_unwrap(x)),
             "str": lambda x: str(_unwrap(x)),
             "int": lambda x: int(_unwrap(x)),
             "float": lambda x: float(_unwrap(x)),

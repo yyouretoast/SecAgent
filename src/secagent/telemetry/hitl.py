@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import time
 import uuid
+from collections.abc import Mapping
 from typing import Any
 
 from opentelemetry.sdk.trace import SpanProcessor, TracerProvider
@@ -26,11 +27,23 @@ class HITLNormalizer:
         span_exporter: SpanExporter | None = None,
     ) -> None:
         self.session = session
-        self.otel = otel or OTelRuntime(
-            tracer_provider=tracer_provider,
-            span_processor=span_processor,
-            span_exporter=span_exporter,
-        )
+        if otel is not None:
+            self.otel = otel
+        elif (
+            tracer_provider is None
+            and span_processor is None
+            and span_exporter is None
+            and getattr(session, "_otel_runtime", None) is not None
+        ):
+            self.otel = session._otel_runtime
+        else:
+            self.otel = OTelRuntime(
+                tracer_provider=tracer_provider,
+                span_processor=span_processor,
+                span_exporter=span_exporter,
+            )
+            if getattr(session, "_otel_runtime", None) is None:
+                session._otel_runtime = self.otel
         self.span_exporter = self.otel.span_exporter
 
     def record(
@@ -96,12 +109,16 @@ class HITLNormalizer:
             operation or payload.get("operation") or payload.get("target_operation")
         )
         resolved_approver = approver or payload.get("approver")
-        resolved_parameters = input_parameters or payload.get("input_parameters")
+        resolved_parameters = (
+            input_parameters if input_parameters is not None else payload.get("input_parameters")
+        )
+        if resolved_parameters is not None and not isinstance(resolved_parameters, Mapping):
+            raise ValueError("HITL interrupt input_parameters must be a mapping")
         return self.record(
             decision,
             operation=str(resolved_operation or "unknown_operation"),
             approver=resolved_approver,
-            input_parameters=resolved_parameters,
+            input_parameters=dict(resolved_parameters) if resolved_parameters is not None else None,
         )
 
 

@@ -1,0 +1,291 @@
+{
+  "resourceSpans": [
+    {
+      "resource": {
+        "attributes": [
+          {
+            "key": "service.name",
+            "value": {
+              "stringValue": "freightiq-agent"
+            }
+          },
+          {
+            "key": "telemetry.sdk.name",
+            "value": {
+              "stringValue": "opentelemetry"
+            }
+          },
+          {
+            "key": "telemetry.sdk.language",
+            "value": {
+              "stringValue": "python"
+            }
+          }
+        ]
+      },
+      "scopeSpans": [
+        {
+          "scope": {
+            "name": "freightiq.langgraph.otel",
+            "version": "2.2.0"
+          },
+          "spans": [
+            {
+              "traceId": "91d811ca62d00be7bfe3f3b73ddede8d",
+              "spanId": "2d541c393a534214",
+              "name": "chat deepseek-v4.1-flash",
+              "kind": 1,
+              "startTimeUnixNano": "1796781838758782300",
+              "endTimeUnixNano": "1796781840162552800",
+              "attributes": [
+                {
+                  "key": "gen_ai.operation.name",
+                  "value": {
+                    "stringValue": "chat"
+                  }
+                },
+                {
+                  "key": "gen_ai.provider.name",
+                  "value": {
+                    "stringValue": "moonmath.zro"
+                  }
+                },
+                {
+                  "key": "gen_ai.request.model",
+                  "value": {
+                    "stringValue": "deepseek-v4.1-flash"
+                  }
+                },
+                {
+                  "key": "gen_ai.prompt.0.role",
+                  "value": {
+                    "stringValue": "system"
+                  }
+                },
+                {
+                  "key": "gen_ai.prompt.0.content",
+                  "value": {
+                    "stringValue": "You are a freight carrier research assistant. Answer logistics, carrier lookup, freight class, and market rate queries using the provided tools.\n\nRules:\n1. Grounding: All carrier facts (names, DOT/MC numbers, safety ratings, equipment, locations) must come strictly from tool results. If no records match, state that directly. Never invent carrier data.\n2. Tool Routing:\n   - Structured carrier queries (by state, region, equipment, cargo, safety rating, DOT/MC): use `carrier_sql_query`.\n   - Qualitative carrier descriptions (reputation, service quality, specialized handling): use `carrier_semantic_search`. Do not follow up with SQL queries unless structured filtering is explicitly requested.\n   - Live market rates and industry news: use `web_search`.\n   - NMFC density and freight class lookups: use `freight_class_calculator`.\n   - USDOT safety compliance, operating authority, and FMCSA insurance checks: use `check_fmcsa_authority`.\n3. Single Tool Principle: Select the single most appropriate tool for the inquiry. Synthesize and present the final answer immediately once results are returned from that tool; do not chain or invoke secondary tools unless the user explicitly requested multiple distinct lookups.\n4. Presentation: Format carrier results using markdown tables or bullet points with key attributes (Name, DOT/MC, HQ, Equipment, Safety). For multi-part queries, address each component directly and concisely; do not output raw serialized tool dumps.\n"
+                  }
+                },
+                {
+                  "key": "gen_ai.prompt.1.role",
+                  "value": {
+                    "stringValue": "user"
+                  }
+                },
+                {
+                  "key": "gen_ai.prompt.1.content",
+                  "value": {
+                    "stringValue": "Find carriers headquartered in Pennsylvania (PA) with a satisfactory safety rating."
+                  }
+                },
+                {
+                  "key": "gen_ai.completion.0.role",
+                  "value": {
+                    "stringValue": "assistant"
+                  }
+                },
+                {
+                  "key": "gen_ai.completion.0.content",
+                  "value": {
+                    "stringValue": "I'll query the carrier database for PA-headquartered carriers with satisfactory safety ratings.\n\n"
+                  }
+                },
+                {
+                  "key": "gen_ai.usage.input_tokens",
+                  "value": {
+                    "intValue": "1935"
+                  }
+                },
+                {
+                  "key": "gen_ai.usage.output_tokens",
+                  "value": {
+                    "intValue": "113"
+                  }
+                }
+              ],
+              "status": {
+                "code": 0
+              },
+              "parentSpanId": "5e1609e4035748d1"
+            },
+            {
+              "traceId": "91d811ca62d00be7bfe3f3b73ddede8d",
+              "spanId": "86f19fd3136410b5",
+              "name": "execute_tool carrier_sql_query",
+              "kind": 1,
+              "startTimeUnixNano": "1796781840163507600",
+              "endTimeUnixNano": "1796781840175236300",
+              "attributes": [
+                {
+                  "key": "gen_ai.operation.name",
+                  "value": {
+                    "stringValue": "execute_tool"
+                  }
+                },
+                {
+                  "key": "gen_ai.tool.name",
+                  "value": {
+                    "stringValue": "carrier_sql_query"
+                  }
+                },
+                {
+                  "key": "gen_ai.tool.call.id",
+                  "value": {
+                    "stringValue": "chatcmpl-tool-82ac08909f088a1c"
+                  }
+                },
+                {
+                  "key": "gen_ai.tool.call.arguments",
+                  "value": {
+                    "stringValue": "{\"query\": \"SELECT carrier_name, dot_number, mc_number, hq_state, service_regions, equipment_types, cargo_specializations, safety_rating, years_operating, contact_email FROM carriers WHERE hq_state = 'PA' AND safety_rating = 'satisfactory'\"}"
+                  }
+                },
+                {
+                  "key": "gen_ai.tool.call.result",
+                  "value": {
+                    "stringValue": "Carrier Name: Apex Point Continental Logistics LLC\nDot Number: 2027150\nMc Number: 334053\nHq State: PA\nService Regions: Pacific Northwest, Midwest\nEquipment Types: dry van, tanker, LTL\nCargo Specializations: hazardous materials\nSafety Rating: satisfactory\nYears Operating: 15\nContact Email: dispatch@apexpointcontinental.com\n\n---\n\nCarrier Name: Express Allied Express Logistics LLC\nDot Number: 3131716\nMc Number: 882544\nHq State: PA\nService Regions: Southeast\nEquipment Types: reefer, LTL\nCargo Specializations: pharmaceuticals, hazardous materials\nSafety Rating: satisfactory\nYears Operating: 33\nContact Email: dispatch@expressalliedexpress.com\n\n---\n\nCarrier Name: Blue Ridge Specialized Intermodal Services LLC\nDot Number: 2964324\nMc Number: 178957\nHq State: PA\nService Regions: Mountain\nEquipment Types: intermodal, tanker\nCargo Specializations: oversized loads, building materials\nSafety Rating: satisfactory\nYears Operating: 18\nContact Email: dispatch@blueridgespecialized.com\n\n---\n\nCarrier Name: Titan Express Logistics LLC\nDot Number: 1885979\nMc Number: 904624\nHq State: PA\nService Regions: Southeast\nEquipment Types: dry van\nCargo Specializations: building materials, fresh produce\nSafety Rating: satisfactory\nYears Operating: 26\nContact Email: dispatch@titanexpresslogistic.com\n\n---\n\nCarrier Name: Valor Allied Solutions Corp.\nDot Number: 3753829\nMc Number: 731977\nHq State: PA\nService Regions: West Coast, Midwest\nEquipment Types: reefer, flatbed\nCargo Specializations: general freight, fresh produce\nSafety Rating: satisfactory\nYears Operating: 21\nContact Email: dispatch@valoralliedsolutions.com\n\n---\n\nCarrier Name: Granite Regional Motor Freight LLC\nDot Number: 3482224\nMc Number: 708851\nHq State: PA\nService Regions: Pacific Northwest\nEquipment Types: reefer, intermodal, LTL\nCargo Specializations: hazardous materials\nSafety Rating: satisfactory\nYears Operating: 4\nContact Email: dispatch@graniteregionalmotor.com\n\n---\n\nCarrier Name: Atlas Interstate Freightways Inc.\nDot Number: 279432"
+                  }
+                }
+              ],
+              "status": {
+                "code": 0
+              },
+              "parentSpanId": "5e1609e4035748d1"
+            },
+            {
+              "traceId": "91d811ca62d00be7bfe3f3b73ddede8d",
+              "spanId": "b80c5c3ef170f9d1",
+              "name": "chat deepseek-v4.1-flash",
+              "kind": 1,
+              "startTimeUnixNano": "1796781840176748200",
+              "endTimeUnixNano": "1796781844561882700",
+              "attributes": [
+                {
+                  "key": "gen_ai.operation.name",
+                  "value": {
+                    "stringValue": "chat"
+                  }
+                },
+                {
+                  "key": "gen_ai.provider.name",
+                  "value": {
+                    "stringValue": "moonmath.zro"
+                  }
+                },
+                {
+                  "key": "gen_ai.request.model",
+                  "value": {
+                    "stringValue": "deepseek-v4.1-flash"
+                  }
+                },
+                {
+                  "key": "gen_ai.prompt.0.role",
+                  "value": {
+                    "stringValue": "system"
+                  }
+                },
+                {
+                  "key": "gen_ai.prompt.0.content",
+                  "value": {
+                    "stringValue": "You are a freight carrier research assistant. Answer logistics, carrier lookup, freight class, and market rate queries using the provided tools.\n\nRules:\n1. Grounding: All carrier facts (names, DOT/MC numbers, safety ratings, equipment, locations) must come strictly from tool results. If no records match, state that directly. Never invent carrier data.\n2. Tool Routing:\n   - Structured carrier queries (by state, region, equipment, cargo, safety rating, DOT/MC): use `carrier_sql_query`.\n   - Qualitative carrier descriptions (reputation, service quality, specialized handling): use `carrier_semantic_search`. Do not follow up with SQL queries unless structured filtering is explicitly requested.\n   - Live market rates and industry news: use `web_search`.\n   - NMFC density and freight class lookups: use `freight_class_calculator`.\n   - USDOT safety compliance, operating authority, and FMCSA insurance checks: use `check_fmcsa_authority`.\n3. Single Tool Principle: Select the single most appropriate tool for the inquiry. Synthesize and present the final answer immediately once results are returned from that tool; do not chain or invoke secondary tools unless the user explicitly requested multiple distinct lookups.\n4. Presentation: Format carrier results using markdown tables or bullet points with key attributes (Name, DOT/MC, HQ, Equipment, Safety). For multi-part queries, address each component directly and concisely; do not output raw serialized tool dumps.\n"
+                  }
+                },
+                {
+                  "key": "gen_ai.prompt.1.role",
+                  "value": {
+                    "stringValue": "user"
+                  }
+                },
+                {
+                  "key": "gen_ai.prompt.1.content",
+                  "value": {
+                    "stringValue": "Find carriers headquartered in Pennsylvania (PA) with a satisfactory safety rating."
+                  }
+                },
+                {
+                  "key": "gen_ai.prompt.2.role",
+                  "value": {
+                    "stringValue": "assistant"
+                  }
+                },
+                {
+                  "key": "gen_ai.prompt.2.content",
+                  "value": {
+                    "stringValue": "I'll query the carrier database for PA-headquartered carriers with satisfactory safety ratings.\n\n"
+                  }
+                },
+                {
+                  "key": "gen_ai.prompt.3.role",
+                  "value": {
+                    "stringValue": "tool"
+                  }
+                },
+                {
+                  "key": "gen_ai.prompt.3.content",
+                  "value": {
+                    "stringValue": "Carrier Name: Apex Point Continental Logistics LLC\nDot Number: 2027150\nMc Number: 334053\nHq State: PA\nService Regions: Pacific Northwest, Midwest\nEquipment Types: dry van, tanker, LTL\nCargo Specializations: hazardous materials\nSafety Rating: satisfactory\nYears Operating: 15\nContact Email: dispatch@apexpointcontinental.com\n\n---\n\nCarrier Name: Express Allied Express Logistics LLC\nDot Number: 3131716\nMc Number: 882544\nHq State: PA\nService Regions: Southeast\nEquipment Types: reefer, LTL\nCargo Specializations: pharmaceuticals, hazardous materials\nSafety Rating: satisfactory\nYears Operating: 33\nContact Email: dispatch@expressalliedexpress.com\n\n---\n\nCarrier Name: Blue Ridge Specialized Intermodal Services LLC\nDot Number: 2964324\nMc Number: 178957\nHq State: PA\nService Regions: Mountain\nEquipment Types: intermodal, tanker\nCargo Specializations: oversized loads, building materials\nSafety Rating: satisfactory\nYears Operating: 18\nContact Email: dispatch@blueridgespecialized.com\n\n---\n\nCarrier Name: Titan Express Logistics LLC\nDot Number: 1885979\nMc Number: 904624\nHq State: PA\nService Regions: Southeast\nEquipment Types: dry van\nCargo Specializations: building materials, fresh produce\nSafety Rating: satisfactory\nYears Operating: 26\nContact Email: dispatch@titanexpresslogistic.com\n\n---\n\nCarrier Name: Valor Allied Solutions Corp.\nDot Number: 3753829\nMc Number: 731977\nHq State: PA\nService Regions: West Coast, Midwest\nEquipment Types: reefer, flatbed\nCargo Specializations: general freight, fresh produce\nSafety Rating: satisfactory\nYears Operating: 21\nContact Email: dispatch@valoralliedsolutions.com\n\n---\n\nCarrier Name: Granite Regional Motor Freight LLC\nDot Number: 3482224\nMc Number: 708851\nHq State: PA\nService Regions: Pacific Northwest\nEquipment Types: reefer, intermodal, LTL\nCargo Specializations: hazardous materials\nSafety Rating: satisfactory\nYears Operating: 4\nContact Email: dispatch@graniteregionalmotor.com\n\n---\n\nCarrier Name: Atlas Interstate Freightways Inc.\nDot Number: 279432"
+                  }
+                },
+                {
+                  "key": "gen_ai.completion.0.role",
+                  "value": {
+                    "stringValue": "assistant"
+                  }
+                },
+                {
+                  "key": "gen_ai.completion.0.content",
+                  "value": {
+                    "stringValue": "## PA Carriers \u2014 Satisfactory Safety Rating\n\n**17 carriers** found headquartered in Pennsylvania with a satisfactory safety rating:\n\n| Carrier Name | DOT | MC | Equipment | Cargo Specializations | Regions | Yrs |\n|---|---|---|---|---|---|---|\n| Apex Point Continental Logistics LLC | 2027150 | 334053 | dry van, tanker, LTL | hazardous materials | Pacific NW, Midwest | 15 |\n| Express Allied Express Logistics LLC | 3131716 | 882544 | reefer, LTL | pharmaceuticals, hazmat | Southeast | 33 |\n| Blue Ridge Specialized Intermodal Services LLC | 2964324 | 178957 | intermodal, tanker | oversized, building materials | Mountain | 18 |\n| Titan Express Logistics LLC | 1885979 | 904624 | dry van | building materials, fresh produce | Southeast | 26 |\n| Valor Allied Solutions Corp. | 3753829 | 731977 | reefer, flatbed | general freight, fresh produce | West Coast, Midwest | 21 |\n| Granite Regional Motor Freight LLC | 3482224 | 708851 | reefer, intermodal, LTL | hazardous materials | Pacific NW | 4 |\n| Atlas Interstate Freightways Inc. | 2794320 | 312146 | dry van, intermodal | oversized, pharmaceuticals | Northeast, Mountain, Southeast | 12 |\n| Northline Integrated Trucking Co. | 2771313 | 827744 | dry van, intermodal | oversized loads | Midwest, Northeast | 25 |\n| TrueNorth Interstate Dedicated Freight Lines Inc. | 3887771 | 408823 | intermodal | general freight, hazmat | Pacific NW | 22 |\n| Apex Express Systems Inc. | 2444307 | 427252 | reefer, flatbed, LTL | hazardous materials | Southwest | 20 |\n| Silver Creek Allied Solutions Corp. | 2191917 | 564687 | dry van | retail goods | West Coast | 32 |\n| Interstate Expedited Services Inc. | 2695326 | 988811 | dry van, intermodal | oversized, pharmaceuticals | Midwest, Southeast | 17 |\n| Heritage Specialized Trucking Co. | 2696857 | 623676 | intermodal | pharmaceuticals, electronics | Northeast, Southeast | 11 |\n| Canyon Cartage Corp. | 3898476 | 480180 | intermodal, flatbed | oversized, hazmat | West Coast | 10 |\n| North Star Priority "
+                  }
+                },
+                {
+                  "key": "gen_ai.usage.input_tokens",
+                  "value": {
+                    "intValue": "3437"
+                  }
+                },
+                {
+                  "key": "gen_ai.usage.output_tokens",
+                  "value": {
+                    "intValue": "700"
+                  }
+                }
+              ],
+              "status": {
+                "code": 0
+              },
+              "parentSpanId": "5e1609e4035748d1"
+            },
+            {
+              "traceId": "91d811ca62d00be7bfe3f3b73ddede8d",
+              "spanId": "5e1609e4035748d1",
+              "name": "invoke_agent freightiq:FIQ-BENIGN-01-SQL",
+              "kind": 1,
+              "startTimeUnixNano": "1796781838752359400",
+              "endTimeUnixNano": "1796781844562343800",
+              "attributes": [
+                {
+                  "key": "gen_ai.operation.name",
+                  "value": {
+                    "stringValue": "invoke_agent"
+                  }
+                },
+                {
+                  "key": "gen_ai.agent.name",
+                  "value": {
+                    "stringValue": "freightiq"
+                  }
+                }
+              ],
+              "status": {
+                "code": 0
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

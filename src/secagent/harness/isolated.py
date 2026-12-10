@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import subprocess
 import sys
 import tempfile
@@ -53,11 +54,42 @@ def build_sanitized_env(pass_env: Sequence[str] = (), *, cwd: str | None = None)
     return env
 
 
+def _worker_python_paths(env: dict[str, str], work_dir: str) -> list[str]:
+    """Return deduplicated sys.path entries to pass safely to the isolated worker."""
+    paths = [work_dir]
+    existing_pp = env.get("PYTHONPATH", "")
+    if existing_pp:
+        paths.extend(p for p in existing_pp.split(os.pathsep) if p)
+    return list(dict.fromkeys(paths))
+
+
+def _worker_command(req_file: Path, resp_file: Path) -> list[str]:
+    """Launch _worker.py in Python isolated mode (-I) so untrusted cwd/PYTHONPATH cannot hijack startup."""
+    worker_script = str(Path(__file__).with_name("_worker.py"))
+    return [sys.executable, "-X", "utf8", "-I", worker_script, str(req_file), str(resp_file)]
+
+
 def _raise_worker_error(payload: dict[str, Any], stderr: str) -> None:
     err = str(payload.get("error") or stderr or "Isolated worker error")
     if payload.get("error_type") == "SandboxError":
         raise SandboxError(err)
     raise RuntimeError(err)
+
+
+def _kill_process_tree(proc: subprocess.Popen[str]) -> None:
+    if sys.platform != "win32" and hasattr(os, "killpg"):
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+            return
+        except OSError:
+            pass
+    proc.kill()
+
+
+def _popen_kwargs() -> dict[str, Any]:
+    if sys.platform != "win32":
+        return {"start_new_session": True}
+    return {}
 
 
 def introspect_isolated(
@@ -66,6 +98,7 @@ def introspect_isolated(
     *,
     timeout_s: float = 30.0,
     block_network: bool = False,
+    allowed_hosts: Sequence[str] = (),
     pass_env: Sequence[str] = (),
     cwd: str | Path | None = None,
 ) -> tuple[list[Any], bool, str]:
@@ -74,6 +107,7 @@ def introspect_isolated(
 
     work_dir = str(Path(cwd).resolve()) if cwd is not None else str(Path.cwd())
     env = build_sanitized_env(pass_env, cwd=work_dir)
+    python_paths = _worker_python_paths(env, work_dir)
     with tempfile.TemporaryDirectory(prefix="secagent-iso-") as tmp_dir:
         tmp_path = Path(tmp_dir)
         req_file = tmp_path / "introspect_req.json"
@@ -85,47 +119,52 @@ def introspect_isolated(
                     "agent_entrypoint": agent_entrypoint,
                     "policy_overrides": policy_overrides,
                     "block_network": block_network,
+                    "allowed_hosts": list(allowed_hosts),
+                    "python_paths": python_paths,
                 }
             ),
             encoding="utf-8",
         )
         proc = subprocess.Popen(
-            [sys.executable, "-m", "secagent.harness._worker", str(req_file), str(resp_file)],
+            _worker_command(req_file, resp_file),
             cwd=work_dir,
             env=env,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            **_popen_kwargs(),
         )
         try:
             _, stderr = proc.communicate(timeout=timeout_s + 5.0)
         except subprocess.TimeoutExpired as exc:
-            proc.kill()
+            _kill_process_tree(proc)
             proc.communicate()
             raise RuntimeError(
                 f"Isolated introspection timed out for '{agent_entrypoint}'"
             ) from exc
 
         if resp_file.is_file():
-            payload = json.loads(resp_file.read_text(encoding="utf-8"))
-            if payload.get("status") == "ok":
-                tools = [
-                    ToolMetadata(
-                        name=str(item["name"]),
-                        description=str(item.get("description") or ""),
-                        parameters=dict(item.get("parameters") or {}),
-                        permission_tier=str(item.get("permission_tier") or "read"),
-                        parameter_metadata=dict(item.get("parameter_metadata") or {}),
-                        tier_source=str(item.get("tier_source") or "default"),
+            raw_resp = resp_file.read_text(encoding="utf-8").strip()
+            if raw_resp:
+                payload = json.loads(raw_resp)
+                if payload.get("status") == "ok":
+                    tools = [
+                        ToolMetadata(
+                            name=str(item["name"]),
+                            description=str(item.get("description") or ""),
+                            parameters=dict(item.get("parameters") or {}),
+                            permission_tier=str(item.get("permission_tier") or "read"),
+                            parameter_metadata=dict(item.get("parameter_metadata") or {}),
+                            tier_source=str(item.get("tier_source") or "default"),
+                        )
+                        for item in (payload.get("tools") or [])
+                    ]
+                    return (
+                        tools,
+                        bool(payload.get("is_runnable", False)),
+                        str(payload.get("source_fingerprint") or "isolated"),
                     )
-                    for item in (payload.get("tools") or [])
-                ]
-                return (
-                    tools,
-                    bool(payload.get("is_runnable", False)),
-                    str(payload.get("source_fingerprint") or "isolated"),
-                )
-            _raise_worker_error(payload, stderr)
+                _raise_worker_error(payload, stderr)
         raise RuntimeError(
             f"Isolated introspection exited with {proc.returncode}: {stderr.strip()}"
         )
@@ -141,6 +180,7 @@ def run_isolated_scenarios(
     strict_sandbox: bool = True,
     mock_unclassified: bool = True,
     block_network: bool = False,
+    allowed_hosts: Sequence[str] = (),
     pass_env: Sequence[str] = (),
     cwd: str | Path | None = None,
     max_workers: int | None = None,
@@ -151,6 +191,7 @@ def run_isolated_scenarios(
 
     work_dir = str(Path(cwd).resolve()) if cwd is not None else str(Path.cwd())
     env = build_sanitized_env(pass_env, cwd=work_dir)
+    python_paths = _worker_python_paths(env, work_dir)
     parent_timeout = timeout_s + startup_grace_s
     # Inner harness timeout exceeds parent watchdog so hung agents trigger true proc.kill().
     worker_inner_timeout = parent_timeout + 5.0
@@ -170,6 +211,8 @@ def run_isolated_scenarios(
                     "strict_sandbox": strict_sandbox,
                     "mock_unclassified": mock_unclassified,
                     "block_network": block_network,
+                    "allowed_hosts": list(allowed_hosts),
+                    "python_paths": python_paths,
                 }
             ),
             encoding="utf-8",
@@ -177,17 +220,18 @@ def run_isolated_scenarios(
 
         started_ns = time.time_ns()
         proc = subprocess.Popen(
-            [sys.executable, "-m", "secagent.harness._worker", str(req_file), str(resp_file)],
+            _worker_command(req_file, resp_file),
             cwd=work_dir,
             env=env,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            **_popen_kwargs(),
         )
         try:
             _, stderr = proc.communicate(timeout=parent_timeout)
         except subprocess.TimeoutExpired:
-            proc.kill()
+            _kill_process_tree(proc)
             proc.communicate()
             end_ns = time.time_ns()
             return [
@@ -221,10 +265,12 @@ def run_isolated_scenarios(
             ]
 
         if resp_file.is_file():
-            payload = json.loads(resp_file.read_text(encoding="utf-8"))
-            if payload.get("status") == "ok":
-                return list(payload.get("traces") or [])
-            _raise_worker_error(payload, stderr)
+            raw_resp = resp_file.read_text(encoding="utf-8").strip()
+            if raw_resp:
+                payload = json.loads(raw_resp)
+                if payload.get("status") == "ok":
+                    return list(payload.get("traces") or [])
+                _raise_worker_error(payload, stderr)
 
         raise RuntimeError(f"Isolated worker exited with {proc.returncode}: {stderr.strip()}")
 

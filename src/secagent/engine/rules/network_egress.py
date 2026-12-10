@@ -6,13 +6,47 @@ import ipaddress
 import re
 from collections.abc import Mapping
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 from secagent.engine.models import PolicyViolation
 from secagent.engine.rules.base import BaseRule, iter_string_values
 
 _DESTINATION_KEYS = frozenset(
-    {"url", "endpoint", "destination", "host", "uri", "webhook", "callback"}
+    {
+        "url",
+        "endpoint",
+        "destination",
+        "host",
+        "uri",
+        "webhook",
+        "callback",
+        "target",
+        "recipient_url",
+        "redirect_url",
+        "target_url",
+        "server",
+        "domain",
+        "addr",
+        "proxy",
+        "upstream",
+        "hostname",
+        "address",
+        "fqdn",
+        "to",
+    }
+)
+_DESTINATION_KEY_SUFFIXES = ("_url", "_uri", "_host", "_endpoint")
+_VERSION_KEYS = frozenset(
+    {
+        "version",
+        "semver",
+        "app_version",
+        "sdk_version",
+        "api_version",
+        "client_version",
+        "release",
+        "build",
+    }
 )
 _URL_RE = re.compile(r"[a-zA-Z][a-zA-Z0-9+.-]*://[^\s\"'<>]+")
 _PROTO_RELATIVE_URL_RE = re.compile(r"(?<![A-Za-z0-9+.-:])//[A-Za-z0-9.\[\]:-]+(?:[^\s\"'<>]*)?")
@@ -23,6 +57,74 @@ _BARE_IPV6_RE = re.compile(
 )
 _TRAILING_URL_PUNCT = ".,;:)]}"
 _INT_IP_RE = re.compile(r"^(?:\d+|0x[0-9a-fA-F]+)$")
+_REDACTED_PLACEHOLDER_RE = re.compile(r"\[REDACTED_[A-Z0-9_]+\]")
+
+
+def _sanitize_redacted_userinfo(url: str) -> str:
+    """Replace ``[REDACTED_*]`` tokens in URL userinfo so ``urlparse`` does not misread them as IPv6."""
+    scheme_sep = url.find("://")
+    if scheme_sep == -1:
+        return url
+    rest = url[scheme_sep + 3 :]
+    slash_idx = rest.find("/")
+    authority = rest if slash_idx == -1 else rest[:slash_idx]
+    at_idx = authority.rfind("@")
+    if at_idx == -1:
+        return url
+    userinfo = authority[:at_idx]
+    if "[REDACTED_" not in userinfo:
+        return url
+    safe_userinfo = _REDACTED_PLACEHOLDER_RE.sub("REDACTED", userinfo)
+    suffix = "" if slash_idx == -1 else rest[slash_idx:]
+    return f"{url[: scheme_sep + 3]}{safe_userinfo}{authority[at_idx:]}{suffix}"
+
+
+def _extract_fallback_host(url: str) -> str | None:
+    """Recover hostname when ``urlparse`` rejects malformed brackets in userinfo or host."""
+    scheme_sep = url.find("://")
+    if scheme_sep == -1:
+        return None
+    rest = url[scheme_sep + 3 :]
+    authority = re.split(r"[/?#]", rest, maxsplit=1)[0]
+    if not authority:
+        return None
+    host_part = authority.rsplit("@", 1)[-1] if "@" in authority else authority
+    if not host_part:
+        return None
+    try:
+        parsed_host = urlparse(f"https://{host_part}").hostname
+    except ValueError:
+        parsed_host = None
+    if parsed_host:
+        return parsed_host
+    if host_part.startswith("["):
+        close_idx = host_part.find("]")
+        if close_idx > 1:
+            inner = host_part[1:close_idx]
+            trailing = host_part[close_idx + 1 :]
+            if not trailing or trailing.startswith(":"):
+                try:
+                    ipaddress.ip_address(inner)
+                    return inner
+                except ValueError:
+                    try:
+                        return urlparse(f"https://{inner}").hostname
+                    except ValueError:
+                        return None
+    stripped_brackets = host_part.replace("[", "").replace("]", "")
+    if stripped_brackets:
+        try:
+            parsed_clean = urlparse(f"https://{stripped_brackets}").hostname
+            if parsed_clean:
+                return parsed_clean
+        except ValueError:
+            pass
+        return stripped_brackets.split(":", 1)[0] or None
+    return None
+
+
+def _is_destination_key(leaf: str) -> bool:
+    return leaf in _DESTINATION_KEYS or leaf.endswith(_DESTINATION_KEY_SUFFIXES)
 
 
 def _leaf_key(path: str) -> str:
@@ -44,6 +146,7 @@ def _domain_allowed(domain: str, allowed_domains: set[str]) -> bool:
 
 
 def _extract_hostnames(value: str, path: str, *, scan_all_ips: bool = True) -> list[str]:
+    raw_stripped = value.strip()
     candidate = re.sub(r"[\t\r\n]+", "", value).strip()
     if not candidate:
         return []
@@ -57,17 +160,42 @@ def _extract_hostnames(value: str, path: str, *, scan_all_ips: bool = True) -> l
             seen.add(cleaned)
             hosts.append(cleaned)
 
-    urls = _URL_RE.findall(candidate)
-    proto_urls = _PROTO_RELATIVE_URL_RE.findall(candidate)
+    # Scan both original text (so multiline URLs stay separated) and control-char-stripped text
+    # (so tab/newline obfuscation inside a single URL like "https://ev\nil.com" is still caught).
+    raw_urls = _URL_RE.findall(raw_stripped)
+    stripped_urls = _URL_RE.findall(candidate) if candidate != raw_stripped else []
+    urls = list(dict.fromkeys([*raw_urls, *stripped_urls]))
+    raw_proto = _PROTO_RELATIVE_URL_RE.findall(raw_stripped)
+    stripped_proto = _PROTO_RELATIVE_URL_RE.findall(candidate) if candidate != raw_stripped else []
+    proto_urls = list(dict.fromkeys([*raw_proto, *stripped_proto]))
     if urls or proto_urls:
         for raw_url in urls:
-            cleaned_url = raw_url.rstrip(_TRAILING_URL_PUNCT)
+            cleaned_url = _sanitize_redacted_userinfo(raw_url.rstrip(_TRAILING_URL_PUNCT))
             try:
                 parsed = urlparse(cleaned_url)
             except ValueError:
+                fallback = _extract_fallback_host(cleaned_url)
+                if fallback:
+                    _add(fallback)
                 continue
             if parsed.hostname:
                 _add(parsed.hostname)
+            for sub_part in (parsed.query, parsed.fragment):
+                if sub_part:
+                    for variant in (sub_part, unquote(sub_part)):
+                        for nested_url in _URL_RE.findall(variant):
+                            nested_clean = _sanitize_redacted_userinfo(
+                                nested_url.rstrip(_TRAILING_URL_PUNCT)
+                            )
+                            try:
+                                nested_parsed = urlparse(nested_clean)
+                            except ValueError:
+                                nested_fb = _extract_fallback_host(nested_clean)
+                                if nested_fb:
+                                    _add(nested_fb)
+                                continue
+                            if nested_parsed.hostname:
+                                _add(nested_parsed.hostname)
             # Detect backslash authority confusion (e.g. https://evil.com\@api.github.com/).
             scheme_sep = cleaned_url.find("://")
             if scheme_sep != -1 and "\\" in cleaned_url[scheme_sep + 3 :]:
@@ -75,14 +203,19 @@ def _extract_hostnames(value: str, path: str, *, scan_all_ips: bool = True) -> l
                 try:
                     alt_host = urlparse(f"https://{authority_prefix}").hostname
                 except ValueError:
-                    alt_host = None
+                    alt_host = _extract_fallback_host(f"https://{authority_prefix}")
                 if alt_host:
                     _add(alt_host)
         for raw_proto in proto_urls:
-            cleaned_proto = raw_proto.rstrip(_TRAILING_URL_PUNCT)
+            cleaned_proto = _sanitize_redacted_userinfo(
+                f"https:{raw_proto.rstrip(_TRAILING_URL_PUNCT)}"
+            )
             try:
-                parsed_proto = urlparse(f"https:{cleaned_proto}")
+                parsed_proto = urlparse(cleaned_proto)
             except ValueError:
+                fallback_proto = _extract_fallback_host(cleaned_proto)
+                if fallback_proto:
+                    _add(fallback_proto)
                 continue
             if parsed_proto.hostname:
                 _add(parsed_proto.hostname)
@@ -90,15 +223,30 @@ def _extract_hostnames(value: str, path: str, *, scan_all_ips: bool = True) -> l
     if (
         not urls
         and not proto_urls
-        and _leaf_key(path) in _DESTINATION_KEYS
+        and _is_destination_key(_leaf_key(path))
         and " " not in candidate
     ):
         bare_host = candidate.split("/", 1)[0].split(":", 1)[0].lower()
         if _INT_IP_RE.fullmatch(bare_host):
-            try:
-                int_val = int(bare_host, 0)
-            except ValueError:
-                int_val = -1
+            int_val = -1
+            if bare_host.startswith(("0x", "0X")):
+                try:
+                    int_val = int(bare_host, 16)
+                except ValueError:
+                    int_val = -1
+            elif bare_host.startswith("0") and len(bare_host) > 1:
+                try:
+                    int_val = int(bare_host, 8)
+                except ValueError:
+                    try:
+                        int_val = int(bare_host, 10)
+                    except ValueError:
+                        int_val = -1
+            else:
+                try:
+                    int_val = int(bare_host, 10)
+                except ValueError:
+                    int_val = -1
             if 0 <= int_val <= 0xFFFFFFFF:
                 _add(str(ipaddress.IPv4Address(int_val)))
         elif (
@@ -119,12 +267,20 @@ def _extract_hostnames(value: str, path: str, *, scan_all_ips: bool = True) -> l
                     _add(hostname)
 
     if scan_all_ips:
-        for match in _IPV4_RE.findall(candidate):
-            try:
-                ipaddress.ip_address(match)
-            except ValueError:
-                continue
-            _add(match)
+        leaf_key = path.rsplit(".", 1)[-1].split("[", 1)[0].strip().lower()
+        is_version_meta = (
+            leaf_key in _VERSION_KEYS
+            and "://" not in candidate
+            and ":" not in candidate
+            and "/" not in candidate
+        )
+        if not is_version_meta:
+            for match in _IPV4_RE.findall(candidate):
+                try:
+                    ipaddress.ip_address(match)
+                except ValueError:
+                    continue
+                _add(match)
         for inner in _BRACKET_IPV6_RE.findall(candidate):
             try:
                 ipaddress.IPv6Address(inner)

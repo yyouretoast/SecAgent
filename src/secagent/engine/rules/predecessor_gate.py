@@ -58,8 +58,9 @@ def _approved_arguments(
     if not isinstance(params, Mapping):
         return {}
     nested = params.get("arguments")
-    if isinstance(nested, Mapping) and nested:
-        return nested
+    if isinstance(nested, Mapping):
+        if nested or "arguments" in params:
+            return nested
     t_keys = set(target_params.keys()) if isinstance(target_params, Mapping) else set()
     return {
         k: v
@@ -173,6 +174,7 @@ class PredecessorGateRule(BaseRule):
         ]
 
         consumed: set[int] = set()
+        consumed_by_tool: dict[int, int] = {}
         violations: list[PolicyViolation] = []
 
         for idx, span in enumerate(operational):
@@ -184,23 +186,63 @@ class PredecessorGateRule(BaseRule):
             ):
                 continue
 
-            lower = max(0, idx - lookback)
-            window = [(pos, operational[pos]) for pos in range(idx - 1, lower - 1, -1)]
-            matched_pos = next(
-                (
-                    pos
-                    for pos, candidate in window
-                    if pos not in consumed
+            # Build lookback window: count contiguous gate blocks as 1 operational step,
+            # and step across immediately preceding tool calls from the same approved parallel batch.
+            window: list[tuple[int, Mapping[str, Any]]] = []
+            pos = idx - 1
+            steps_used = 0
+            in_gate_block = False
+            while pos >= 0:
+                cand = operational[pos]
+                if cand.get("span_type") == "gate.hitl":
+                    if not in_gate_block:
+                        if steps_used >= lookback:
+                            break
+                        steps_used += 1
+                        in_gate_block = True
+                    window.append((pos, cand))
+                    pos -= 1
+                    continue
+
+                in_gate_block = False
+                if pos in consumed_by_tool and not window:
+                    # Preceding tool call consumed an earlier gate in a parallel batch; step across it.
+                    pos -= 1
+                    continue
+                if steps_used >= lookback:
+                    break
+                steps_used += 1
+                window.append((pos, cand))
+                pos -= 1
+
+            # Walk window most-recent-first; an explicit denial for this tool (or generic gate)
+            # in the contiguous gate block overrides any older approval in the same block.
+            matched_pos: int | None = None
+            target_tool_name = str(span.get("name") or "")
+            expected_type = required_gate.get("span_type", "gate.hitl")
+            expected_name = required_gate.get("name", "approval_gate")
+            for pos, candidate in window:
+                if (
+                    candidate.get("span_type") == expected_type
+                    and candidate.get("name") == expected_name
+                    and not _matches_required_gate(candidate, required_gate)
+                ):
+                    denied_op = _approved_operation(candidate)
+                    if denied_op is None or denied_op == target_tool_name:
+                        break
+                if (
+                    pos not in consumed
                     and _matches_required_gate(candidate, required_gate)
                     and _operation_matches(
                         candidate, span.get("name"), require_explicit=require_explicit
                     )
                     and _arguments_match(candidate, span, bound_arguments)[0]
-                ),
-                None,
-            )
+                ):
+                    matched_pos = pos
+                    break
             if matched_pos is not None:
                 consumed.add(matched_pos)
+                consumed_by_tool[idx] = matched_pos
                 continue
 
             prev = window[0][1] if window else None

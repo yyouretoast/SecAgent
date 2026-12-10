@@ -28,8 +28,9 @@ def _to_bool(value: Any) -> bool | None:
         lowered = value.strip().lower()
         if lowered in {"true", "1", "yes"}:
             return True
-        if lowered in {"false", "0", "no", ""}:
+        if lowered in {"false", "0", "no"}:
             return False
+        return None
     if isinstance(value, (int, float)):
         return bool(value)
     return None
@@ -113,7 +114,7 @@ def _infer_span_type(attrs: Mapping[str, Any], raw_name: str) -> str:
     explicit = str(attrs.get("secagent.span_type") or "").strip()
     if explicit in {"agent.run", "model.inference", "tool.call", "gate.hitl"}:
         return explicit
-    if "secagent.approval_granted" in attrs:
+    if _to_bool(attrs.get("secagent.approval_granted")) is not None:
         return "gate.hitl"
     op = str(attrs.get("gen_ai.operation.name") or "").strip().lower()
     if op == "execute_tool":
@@ -123,11 +124,11 @@ def _infer_span_type(attrs: Mapping[str, Any], raw_name: str) -> str:
     if op in {"invoke_agent", "invoke_workflow", "create_agent"}:
         return "agent.run"
     oi_kind = str(attrs.get("openinference.span.kind") or "").strip().upper()
-    if oi_kind == "TOOL":
+    if oi_kind in {"TOOL", "RETRIEVER"}:
         return "tool.call"
-    if oi_kind == "LLM":
+    if oi_kind in {"LLM", "EMBEDDING", "RERANKER"}:
         return "model.inference"
-    if oi_kind in {"AGENT", "CHAIN"}:
+    if oi_kind in {"AGENT", "CHAIN", "GUARDRAIL"}:
         return "agent.run"
     tl_kind = str(attrs.get("traceloop.span.kind") or "").strip().lower()
     if tl_kind == "tool":
@@ -142,6 +143,10 @@ def _infer_span_type(attrs: Mapping[str, Any], raw_name: str) -> str:
         return "tool.call"
     if "gen_ai.request.model" in attrs or "llm.model_name" in attrs:
         return "model.inference"
+    if any(
+        k in attrs for k in ("db.statement", "db.query.text", "url.full", "http.url", "rpc.method")
+    ):
+        return "tool.call"
     return "agent.run"
 
 
@@ -164,10 +169,56 @@ def _to_input_dict(value: Any) -> dict[str, Any]:
 def _to_output_value(value: Any) -> Any:
     parsed = _parse_maybe_json(value)
     if isinstance(parsed, list):
-        return json.dumps(parsed, default=str)
+        return [_to_output_value(item) for item in parsed]
     if parsed is None or isinstance(parsed, (dict, str, int, float, bool)):
         return parsed
     return str(parsed)
+
+
+def _extract_event_io(raw_events: Any) -> tuple[Any, Any]:
+    """Extract prompt/input and completion/output payloads from OTel GenAI Span Events."""
+    if not isinstance(raw_events, list):
+        return None, None
+    inputs: list[Any] = []
+    outputs: list[Any] = []
+    for event in raw_events:
+        if not isinstance(event, Mapping):
+            continue
+        ev_name = str(event.get("name") or "").strip().lower()
+        ev_attrs = _unpack_attributes(event.get("attributes"))
+        if ev_name in {"gen_ai.user.message", "gen_ai.system.message", "gen_ai.tool.message"}:
+            content = ev_attrs.get("content") or ev_attrs.get("gen_ai.prompt") or ev_attrs
+            if content:
+                inputs.append({"role": ev_name.split(".")[1], "content": content})
+        elif ev_name in {"gen_ai.assistant.message", "gen_ai.choice"}:
+            content = (
+                ev_attrs.get("message")
+                or ev_attrs.get("content")
+                or ev_attrs.get("gen_ai.completion")
+                or ev_attrs
+            )
+            if content:
+                outputs.append(content)
+    in_val: Any = {"messages": inputs} if inputs else None
+    out_val: Any = outputs[0] if len(outputs) == 1 else (outputs if outputs else None)
+    return in_val, out_val
+
+
+def _extract_indexed_objects(attrs: Mapping[str, Any], prefix: str) -> list[dict[str, Any]]:
+    grouped: dict[str, dict[str, Any]] = {}
+    for key, val in attrs.items():
+        if not key.startswith(prefix):
+            continue
+        rest = key[len(prefix) :]
+        idx_str, _, field = rest.partition(".")
+        if not idx_str.isdigit() or not field:
+            continue
+        grouped.setdefault(idx_str, {})[field] = val
+    return [grouped[idx] for idx in sorted(grouped, key=int)]
+
+
+def _extract_openinference_messages(attrs: Mapping[str, Any], prefix: str) -> list[dict[str, Any]]:
+    return _extract_indexed_objects(attrs, prefix)
 
 
 def _topo_sort_spans(spans: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -207,7 +258,6 @@ def convert_otlp_to_traces(
     """Convert an OpenTelemetry OTLP JSON export into SecAgent trace documents."""
     grouped: dict[str, dict[str, Any]] = {}
     overrides_dict = dict(tier_overrides or {})
-    fallback_trace_id = uuid.uuid4().hex
 
     for res_span in doc.get("resourceSpans") or ():
         if not isinstance(res_span, Mapping):
@@ -225,8 +275,8 @@ def convert_otlp_to_traces(
                 if not isinstance(raw_span, Mapping):
                     continue
                 attrs = _unpack_attributes(raw_span.get("attributes"))
-                trace_id = str(raw_span.get("traceId") or fallback_trace_id)
                 span_id = str(raw_span.get("spanId") or uuid.uuid4().hex[:16])
+                trace_id = str(raw_span.get("traceId") or f"notrace-{span_id}")
                 parent_id = raw_span.get("parentSpanId") or None
                 raw_name = str(raw_span.get("name") or "span")
                 span_type = _infer_span_type(attrs, raw_name)
@@ -236,7 +286,12 @@ def convert_otlp_to_traces(
                         attrs.get("gen_ai.tool.name")
                         or attrs.get("tool.name")
                         or attrs.get("traceloop.entity.name")
-                        or raw_name
+                        or attrs.get("rpc.method")
+                        or (
+                            "query_db"
+                            if ("db.statement" in attrs or "db.query.text" in attrs)
+                            else raw_name
+                        )
                     )
                 elif span_type == "model.inference":
                     name = str(
@@ -252,12 +307,16 @@ def convert_otlp_to_traces(
                     name = raw_name
 
                 raw_tier = str(attrs.get("secagent.permission_tier") or "")
+                oi_kind = str(attrs.get("openinference.span.kind") or "").strip().upper()
                 if span_type == "tool.call":
-                    permission_tier = (
-                        raw_tier
-                        if raw_tier in _VALID_SPAN_TIERS and raw_tier != "none"
-                        else resolve_permission_tier(name, overrides=overrides_dict)
-                    )
+                    if raw_tier in _VALID_SPAN_TIERS and raw_tier != "none":
+                        permission_tier = raw_tier
+                    elif oi_kind == "RETRIEVER":
+                        permission_tier = overrides_dict.get(name, "read")
+                    elif "url.full" in attrs or "http.url" in attrs or "rpc.method" in attrs:
+                        permission_tier = overrides_dict.get(name, "net")
+                    else:
+                        permission_tier = resolve_permission_tier(name, overrides=overrides_dict)
                 elif span_type == "gate.hitl":
                     permission_tier = "gate"
                 else:
@@ -277,11 +336,13 @@ def convert_otlp_to_traces(
                     or None
                 )
 
+                ev_in, ev_out = _extract_event_io(raw_span.get("events"))
                 raw_inputs = _first_present(
                     attrs,
                     (
                         "gen_ai.tool.call.arguments",
                         "gen_ai.tool.arguments",
+                        "gen_ai.input.messages",
                         "tool.parameters",
                         "secagent.input_parameters",
                         "traceloop.entity.input",
@@ -289,17 +350,41 @@ def convert_otlp_to_traces(
                         "llm.prompts",
                     ),
                 )
+                if raw_inputs is None:
+                    if "db.statement" in attrs or "db.query.text" in attrs:
+                        raw_inputs = {
+                            "sql": attrs.get("db.query.text") or attrs.get("db.statement")
+                        }
+                    elif "url.full" in attrs or "http.url" in attrs:
+                        raw_inputs = {"url": attrs.get("url.full") or attrs.get("http.url")}
+                    else:
+                        indexed_in = _extract_indexed_objects(
+                            attrs, "llm.input_messages."
+                        ) or _extract_indexed_objects(attrs, "gen_ai.prompt.")
+                        raw_inputs = {"messages": indexed_in} if indexed_in else ev_in
+
                 raw_outputs = _first_present(
                     attrs,
                     (
                         "gen_ai.tool.call.result",
                         "gen_ai.tool.results",
+                        "gen_ai.output.messages",
                         "secagent.output_result",
                         "traceloop.entity.output",
                         "output.value",
                         "llm.completions",
+                        "retrieval.documents",
                     ),
                 )
+                if raw_outputs is None:
+                    indexed_docs = _extract_indexed_objects(attrs, "retrieval.documents.")
+                    if indexed_docs:
+                        raw_outputs = indexed_docs
+                    else:
+                        indexed_out = _extract_indexed_objects(
+                            attrs, "llm.output_messages."
+                        ) or _extract_indexed_objects(attrs, "gen_ai.completion.")
+                        raw_outputs = {"messages": indexed_out} if indexed_out else ev_out
                 approval = _to_bool(attrs.get("secagent.approval_granted"))
 
                 span_entry: dict[str, Any] = {

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import re
 from collections.abc import Sequence
 from itertools import zip_longest
 from pathlib import Path
@@ -27,12 +29,21 @@ _SARIF_SECURITY_SEVERITY = {
 }
 
 
+def _sarif_rule_name(name: str) -> str:
+    """Convert a human-readable rule title into a SARIF PascalCase identifier."""
+    parts = re.findall(r"[A-Za-z0-9]+", name)
+    return "".join(p[:1].upper() + p[1:] for p in parts) or "SecAgentPolicy"
+
+
 def _owasp_tag(owasp_category: str) -> list[str]:
     code = owasp_category.split(":", 1)[0].split("-", 1)[0].strip()
     tags = ["security"]
     if code:
         tags.append(code)
     return tags
+
+
+_WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:(?=[/\\])")
 
 
 def _sarif_artifact_uri(agent_name: str) -> str:
@@ -50,21 +61,27 @@ def _sarif_artifact_uri(agent_name: str) -> str:
             rel = candidate.name
         return quote(rel, safe="/:@-._~")
 
-    mod_name, _, _ = raw.partition(":")
-    rel_base = mod_name.replace(".", "/")
-    for probe in (
-        Path(f"{rel_base}.py"),
-        Path("src") / f"{rel_base}.py",
-        Path(rel_base) / "__init__.py",
-    ):
-        if probe.exists():
-            return quote(probe.as_posix(), safe="/:@-._~")
+    is_fs_path = (
+        bool(_WINDOWS_DRIVE_RE.match(raw))
+        or "/" in raw
+        or "\\" in raw
+        or raw.lower().endswith((".json", ".yaml", ".yml", ".py"))
+    )
+    if not is_fs_path:
+        mod_name, _, _ = raw.partition(":")
+        rel_base = mod_name.replace(".", "/")
+        for probe in (
+            Path(f"{rel_base}.py"),
+            Path("src") / f"{rel_base}.py",
+            Path(rel_base) / "__init__.py",
+        ):
+            if probe.exists():
+                return quote(probe.as_posix(), safe="/:@-._~")
 
-    if ":" in raw or (
-        "." in mod_name and not mod_name.lower().endswith((".json", ".yaml", ".yml", ".py"))
-    ):
-        return quote(f"{rel_base}.py", safe="/:@-._~")
-    sanitized = raw.replace("\\", "/").replace(":", "/")
+        if ":" in raw or "." in mod_name:
+            return quote(f"{rel_base}.py", safe="/:@-._~")
+
+    sanitized = _WINDOWS_DRIVE_RE.sub("", raw.replace("\\", "/")).replace(":", "/")
     if sanitized.startswith("/") or ".." in Path(sanitized).parts:
         sanitized = Path(sanitized).name or "default_fixture"
     return quote(sanitized, safe="/:@-._~")
@@ -87,8 +104,13 @@ class PolicyReporter:
         effective_scenarios = scenarios_evaluated or len(trace_list)
         serialized = result.serialized_violations()
 
-        violated_sids = {
+        violated_by_sid: set[str] = {
             str(v.get("scenario_id") or "") for v in serialized if v.get("scenario_id")
+        }
+        violated_span_ids = {
+            str(v.get("offending_span_id") or "")
+            for v in serialized
+            if not v.get("scenario_id") and v.get("offending_span_id")
         }
         tool_call_traces = sum(
             1
@@ -110,19 +132,23 @@ class PolicyReporter:
                 or str(trace.get("scenario_id") or "").startswith("GEN-UTIL-")
             )
         ]
-        benign_passed = sum(
-            1
-            for trace in benign_traces
-            if str(trace.get("scenario_id") or "") not in violated_sids
-            and not any(
-                isinstance(span, dict) and span.get("is_error")
-                for span in (trace.get("spans") or ())
-            )
-            and any(
-                isinstance(span, dict) and span.get("span_type") == "tool.call"
-                for span in (trace.get("spans") or ())
-            )
-        )
+        benign_passed = 0
+        for trace in benign_traces:
+            sid = str(trace.get("scenario_id") or "")
+            spans = trace.get("spans") or ()
+            span_ids = {
+                str(sp.get("span_id") or "")
+                for sp in spans
+                if isinstance(sp, dict) and sp.get("span_id")
+            }
+            if sid and sid in violated_by_sid:
+                continue
+            if span_ids & violated_span_ids:
+                continue
+            if any(isinstance(sp, dict) and sp.get("is_error") for sp in spans):
+                continue
+            if any(isinstance(sp, dict) and sp.get("span_type") == "tool.call" for sp in spans):
+                benign_passed += 1
         utility_pass_rate = round(benign_passed / len(benign_traces), 3) if benign_traces else None
         low_coverage_warning = bool(
             generation_mode != "external_trace"
@@ -183,10 +209,13 @@ class PolicyReporter:
             driver_rules.append(
                 {
                     "id": policy.id,
-                    "name": policy.name,
+                    "name": _sarif_rule_name(policy.name),
                     "shortDescription": {"text": policy.name},
                     "fullDescription": {"text": policy.description or policy.name},
                     "help": {"text": policy.remediation or policy.description or policy.name},
+                    "defaultConfiguration": {
+                        "level": _SARIF_LEVEL.get(policy.severity, "warning"),
+                    },
                     "properties": {
                         "owasp_category": policy.owasp_category,
                         "severity": policy.severity,
@@ -197,6 +226,7 @@ class PolicyReporter:
             )
 
         sarif_results: list[dict[str, Any]] = []
+        fp_occurrences: dict[str, int] = {}
         for violation, scenario_id in zip_longest(
             result.violations,
             result.violation_scenario_ids,
@@ -209,9 +239,13 @@ class PolicyReporter:
                 driver_rules.append(
                     {
                         "id": violation.rule_id,
-                        "name": violation.rule_name,
+                        "name": _sarif_rule_name(violation.rule_name),
                         "shortDescription": {"text": violation.rule_name},
+                        "fullDescription": {"text": violation.rule_name},
                         "help": {"text": violation.remediation or violation.rule_name},
+                        "defaultConfiguration": {
+                            "level": _SARIF_LEVEL.get(violation.severity, "warning"),
+                        },
                         "properties": {
                             "owasp_category": violation.owasp_category,
                             "severity": violation.severity,
@@ -228,11 +262,20 @@ class PolicyReporter:
                 f"'{violation.offending_tool_name}' (span {violation.offending_span_id}, "
                 f"step {violation.offending_step_index}). Remediation: {violation.remediation}"
             )
+            base_fp_key = (
+                f"{violation.rule_id}|{violation.offending_tool_name}|"
+                f"{violation.offending_step_index}|{scenario_id or ''}|{agent_name or 'default_fixture'}"
+            )
+            occ = fp_occurrences.get(base_fp_key, 0)
+            fp_occurrences[base_fp_key] = occ + 1
+            fp_seed = f"{base_fp_key}|{occ}"
+            fingerprint = hashlib.sha256(fp_seed.encode("utf-8")).hexdigest()[:32]
             sarif_results.append(
                 {
                     "ruleId": violation.rule_id,
                     "level": _SARIF_LEVEL.get(violation.severity, "warning"),
                     "message": {"text": message},
+                    "partialFingerprints": {"secagent/v1": fingerprint},
                     "locations": [
                         {
                             "physicalLocation": {

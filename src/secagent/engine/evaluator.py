@@ -45,11 +45,14 @@ class PolicyEngine:
         policy_path: str | Path | None = None,
     ) -> None:
         self.ruleset = ruleset if ruleset is not None else PolicyLoader(policy_path).load()
-        self.rules: list[BaseRule] = [
-            RULE_REGISTRY[policy.rule_type](policy)
-            for policy in self.ruleset.policies
-            if policy.rule_type in RULE_REGISTRY
-        ]
+        self.rules: list[BaseRule] = []
+        for policy in self.ruleset.policies:
+            rule_cls = RULE_REGISTRY.get(policy.rule_type)
+            if rule_cls is None:
+                raise ValueError(
+                    f"Unsupported rule_type {policy.rule_type!r} in policy '{policy.id}'"
+                )
+            self.rules.append(rule_cls(policy))
 
     def evaluate_trace(self, trace: Mapping[str, Any]) -> EvaluationResult:
         """Evaluate a single trace document across all configured rules."""
@@ -63,15 +66,21 @@ class PolicyEngine:
         updated_spans: list[Any] = []
         changed = False
         for span in spans:
+            if not isinstance(span, Mapping) or span.get("span_type") != "tool.call":
+                updated_spans.append(span)
+                continue
+            attrs = span.get("attributes")
+            tier_source = (
+                attrs.get("secagent.tier_source") if isinstance(attrs, Mapping) else None
+            ) or span.get("tier_source")
+            current_tier = span.get("permission_tier")
+            tool_key = str(span.get("name") or "")
             if (
-                isinstance(span, Mapping)
-                and span.get("span_type") == "tool.call"
-                and (not span.get("permission_tier") or span.get("permission_tier") == "none")
-                and str(span.get("name") or "") in overrides
+                tier_source != "decorator"
+                and tool_key in overrides
+                and overrides[tool_key] != current_tier
             ):
-                updated_spans.append(
-                    {**span, "permission_tier": overrides[str(span.get("name") or "")]}
-                )
+                updated_spans.append({**span, "permission_tier": overrides[tool_key]})
                 changed = True
             else:
                 updated_spans.append(span)
@@ -87,6 +96,18 @@ class PolicyEngine:
         total_spans = 0
 
         for raw_trace in traces:
+            if not isinstance(raw_trace, Mapping):
+                raise ValueError(
+                    f"Trace document must be a mapping, got {type(raw_trace).__name__}"
+                )
+            raw_spans = raw_trace.get("spans")
+            if raw_spans is not None and (
+                not isinstance(raw_spans, Sequence)
+                or isinstance(raw_spans, (str, bytes, bytearray))
+            ):
+                raise ValueError(
+                    f"Trace 'spans' field must be a sequence, got {type(raw_spans).__name__}"
+                )
             trace = self._apply_tier_overrides(raw_trace)
             spans = trace.get("spans", ())
             if isinstance(spans, Sequence) and not isinstance(spans, (str, bytes, bytearray)):

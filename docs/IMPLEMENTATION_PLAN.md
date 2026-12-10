@@ -2,8 +2,8 @@
 
 | Field | Value |
 | :--- | :--- |
-| **Program** | DEPI Agentic AI Track Capstone (5-week delivery, 5 engineers) |
-| **Status** | **Delivered & Verified (`v0.1.0`)** |
+| **Program** | DEPI Agentic AI Track Capstone (~2-month delivery / 9 active weeks, `2026-10-05` – `2026-12-08`, repo init `2026-09-22`, 5 engineers) |
+| **Status** | **Delivered & Verified (`v0.1.2`)** |
 | **Stack** | Python 3.11+, Pydantic v2, OpenTelemetry SDK, Typer, Rich, optional LangGraph & Streamlit |
 | **Related Docs** | [RFC-001](RFC-001-architecture.md) · [User Stories](USER_STORIES.md) · [Playbook](PLAYBOOK.md) · [README](../README.md) |
 
@@ -56,14 +56,15 @@ src/secagent/
 ├── engine/
 │   ├── loader.py           # Strict Pydantic PolicyLoader for security_rules.yaml
 │   ├── evaluator.py        # PolicyEngine + tool_tier_overrides resolution
-│   ├── reporter.py         # PolicyReporter (JSON summary + SARIF 2.1.0)
-│   └── rules/              # 9 rule evaluators (incl. trace_expression DSL) + ASI04 scan
+│   ├── reporter.py         # PolicyReporter (JSON summary + deterministic SARIF 2.1.0)
+│   └── rules/              # 9 trace rule evaluators (10 YAML rules + AST DSL) + ASI04 scan
 ├── reporting/
 │   └── markdown.py         # GitHub PR sticky Markdown triage formatter
-├── schemas/                # Packaged trace_event.schema.json (wheel force-include)
+├── dashboard/              # Modular Streamlit data, chart specs & hosted demo helpers
 ├── cli.py                  # Typer CLI (scan, test, scan-mcp, generate, fuzz, serve)
 ├── ui.py                   # Rich terminal header, violation cards & OWASP scorecard
 └── app.py                  # Streamlit waterfall & --baseline diff dashboard
+# Plus repo-root schemas/trace_event.schema.json (wheel force-include)
 ```
 
 ---
@@ -100,13 +101,13 @@ src/secagent/
 
 ## 4. Delivered Milestone Ledger
 
-| Week | Milestone | Status | Verification Gate |
+| Phase / Window | Milestone | Status | Verification Gate |
 | :--- | :--- | :---: | :--- |
-| **Week 1** | Subsystem scaffolding & isolated unit logic | ✅ Complete | Isolated unit suites pass per module |
-| **Week 2** | Harness + Telemetry integration | ✅ Complete | Agent runs emit Draft 2020-12 schema-valid traces |
-| **Week 3** | Generator + Policy Engine integration | ✅ Complete | Engine flags violating traces with exit `1` |
-| **Week 4** | CLI, GitHub Action & Streamlit dashboard | ✅ Complete | End-to-end `secagent scan` & `secagent serve` green |
-| **Week 5** | Hardening, OTLP/MCP/DSL/Isolation & defense prep | ✅ Complete | `465` tests, `ruff`, `mypy`, core wheel & live PR `#62` verified |
+| **Repo Init (`2026-09-22`) & Weeks 1–3 (`Oct 5–25`)** | Core scaffolding, CLI, Action (`US-5.2`) & telemetry contracts | ✅ Complete | Isolated unit suites + composite `action.yml` & Draft 2020-12 schema |
+| **Weeks 4–6 (`Oct 26–Nov 15`)** | Harness, sandbox virtualization, generator & fuzzer integration | ✅ Complete | Candidate runs emit redacted traces & cached attack suites |
+| **Week 7 (`Nov 16–22`)** | Policy Engine (`US-4.2`–`US-4.8`), CLI wiring & Streamlit dashboard | ✅ Complete | Full OWASP rule evaluation exits `1` on violating fixtures; `secagent serve` green |
+| **Week 8 (`Nov 23–29`)** | OTLP ingestion, MCP scanner, AST DSL, `--isolate` & `SecAgentGuardrail` | ✅ Complete | Framework-agnostic OTLP/MCP lanes, runtime SDK & core wheel packaging |
+| **Week 9 (`Nov 30–Dec 9`)** | Security hardening (`v0.1.2`), hosted demo, real OTLP schemas & SARIF parity | ✅ Complete | `560` tests, `ruff`, `mypy`, core wheel, recorded FreightIQ OTLP eval & live PR `#62` verified |
 
 ---
 
@@ -114,8 +115,8 @@ src/secagent/
 
 | Target | Command |
 | :--- | :--- |
-| Full test suite (`465` tests) | `pytest tests/ -v` |
-| Lint, format & static types | `ruff check . && ruff format --check . && mypy src/secagent` |
-| 26-case synthetic regression benchmark | `python scripts/benchmark_eval.py` |
+| Full test suite (`560` tests) | `uv run pytest tests/ -v` |
+| Lint, format & static types | `uv run ruff check . && uv run ruff format --check . && uv run mypy src/secagent` |
+| Deterministic rule & OTLP fixture suites | `uv run python scripts/benchmark_eval.py` and `uv run python scripts/benchmark_eval.py --corpus` |
 | Core-only wheel smoke test | `uv build --wheel` (verified in CI `Core Wheel Packaging (No LangGraph)`) |
-| Reference agent E2E gate | `secagent scan --agent examples.finance_agent.agent:app` |
+| Reference agent E2E gate | `uv run secagent scan --agent examples.finance_agent.agent:app` |

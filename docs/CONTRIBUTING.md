@@ -43,15 +43,15 @@ For simple invariants, prefer [`trace_expression`](../src/secagent/engine/rules/
 
 ---
 
-## 4. Module Ownership
+## 4. Subsystem Map
 
-| Owner | Role | Primary Directory | Deliverable Artifact |
+| Subsystem | Scope | Primary Directory | Deliverable Artifact |
 | :--- | :--- | :--- | :--- |
-| **Student 1** | Agent Harness & SDK | [`harness/`](../src/secagent/harness/), [`sdk/`](../src/secagent/sdk/) | Introspector, sandbox, isolator, MCP scanner & SDK |
-| **Student 2** | Scenario Generator | [`generator/`](../src/secagent/generator/) | Dynamic synthesizer, fuzzer & SHA-256 cache |
-| **Student 3** | Telemetry & OTel | [`telemetry/`](../src/secagent/telemetry/) | OTel `gen_ai.*` callbacks, OTLP adapter & PII redactor |
-| **Student 4** | Policy Engine | [`engine/`](../src/secagent/engine/) | Strict YAML loader, 9 rule evaluators & SARIF reporter |
-| **Student 5** | Action, CLI & UI | [`action.yml`](../action.yml), [`cli.py`](../src/secagent/cli.py), [`app.py`](../src/secagent/app.py), [`reporting/`](../src/secagent/reporting/) | Composite Action, Typer CLI, PR formatter & Streamlit UI |
+| **Harness & SDK** | Agent introspection, sandbox, isolation, MCP & runtime SDK | [`harness/`](../src/secagent/harness/), [`sdk/`](../src/secagent/sdk/) | Introspector, sandbox, isolator, MCP scanner & `SecAgentGuardrail` |
+| **Generator** | Attack synthesis, parameter fuzzing & suite caching | [`generator/`](../src/secagent/generator/) | Dynamic synthesizer, fuzzer & SHA-256 cache |
+| **Telemetry & OTLP** | OTel callbacks, OTLP ingestion & redaction | [`telemetry/`](../src/secagent/telemetry/) | OTel `gen_ai.*` callbacks, OTLP adapter & PII redactor |
+| **Policy Engine** | Declarative OWASP rules, AST DSL & reporting | [`engine/`](../src/secagent/engine/) | Strict YAML loader, 9 trace rule evaluators (10 YAML rules) & SARIF reporter |
+| **Action, CLI & UI** | CI gate, CLI commands & local/hosted dashboard | [`action.yml`](../action.yml), [`cli.py`](../src/secagent/cli.py), [`app.py`](../src/secagent/app.py), [`dashboard/`](../src/secagent/dashboard/), [`reporting/`](../src/secagent/reporting/) | Composite Action, Typer CLI, PR formatter & Streamlit UI |
 
 ---
 
@@ -64,10 +64,11 @@ For simple invariants, prefer [`trace_expression`](../src/secagent/engine/rules/
 2. **One story or focused change per PR** so `main` stays green and easy to review.
 3. Run the full local verification suite before pushing:
    ```bash
-   pytest tests/ -v
-   ruff check .
-   ruff format --check .
-   mypy src/secagent
-   python scripts/benchmark_eval.py
+   uv run pytest tests/ -v
+   uv run ruff check .
+   uv run ruff format --check .
+   uv run mypy src/secagent
+   uv run python scripts/benchmark_eval.py
+   uv run python scripts/benchmark_eval.py --corpus
    ```
 4. Open a pull request against `main` using [`.github/pull_request_template.md`](../.github/pull_request_template.md). Merging requires a passing `OWASP Policy Invariants & Action Gate` CI check and review approval.

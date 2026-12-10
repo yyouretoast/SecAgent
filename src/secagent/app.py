@@ -2,27 +2,65 @@
 
 from __future__ import annotations
 
-import argparse
 import inspect
 import json
-import re
+import os
 from pathlib import Path
 from typing import Any
 
-_STATUS_COLORS = {
-    "VIOLATION": "#d93025",
-    "gate.hitl": "#f9ab00",
-    "tool.call": "#1a73e8",
-    "other": "#5f6368",
-}
-
-_SEVERITY_ORDER = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3}
-_OWASP_TRACKS = ("ASI01", "ASI02", "ASI03", "ASI04", "ASI05", "ASI06", "ASI08", "ASI10")
-_SEQUENTIAL_SCENARIO_RE = re.compile(r"^(GEN-[A-Z0-9-]+|FUZZ)-\d+$")
-_TOOL_MESSAGE_RE = re.compile(
-    r"^content=(['\"])(.*?)\1(?:\s+name=(['\"])(.*?)\3)?(?:\s+tool_call_id=(['\"])(.*?)\5)?",
-    re.DOTALL,
+from secagent.dashboard.charts import (
+    build_owasp_breakdown,
+    build_timeline_rows,
+    build_waterfall_chart_spec,
 )
+from secagent.dashboard.data import (
+    _OWASP_TRACKS,
+    _SEVERITY_ORDER,
+    _format_step,
+    _parse_display_output,
+    _raw_trace_duration_ms,
+    _report_flag_explicit,
+    _resolve_local_input_path,
+    _short_owasp_code,
+    _short_pin,
+    _total_trace_duration_ms,
+    _trace_violation_count,
+    diff_violations,
+    extract_traces,
+    index_violations,
+    load_json_document,
+    parse_app_args,
+    span_violations,
+)
+from secagent.dashboard.data import (
+    safe_int as _safe_int,
+)
+from secagent.dashboard.demo import (
+    _DEMO_PRESETS,
+    _build_demo_bundle,
+    _get_live_cli_url,
+    load_demo_bundle,
+    resolve_is_hosted_demo,
+)
+
+__all__ = [
+    "_build_demo_bundle",
+    "_format_step",
+    "_parse_display_output",
+    "_total_trace_duration_ms",
+    "build_owasp_breakdown",
+    "build_timeline_rows",
+    "build_waterfall_chart_spec",
+    "diff_violations",
+    "extract_traces",
+    "index_violations",
+    "load_demo_bundle",
+    "load_json_document",
+    "main",
+    "parse_app_args",
+    "render_dashboard",
+    "span_violations",
+]
 
 
 def _supports_kwarg(fn: Any, kwarg: str) -> bool:
@@ -44,443 +82,59 @@ def _opt_kwargs(fn: Any, **kwargs: Any) -> dict[str, Any]:
     return {k: v for k, v in kwargs.items() if _supports_kwarg(fn, k)}
 
 
-def _safe_int(value: Any, default: int = 0) -> int:
-    """Coerce ``value`` to ``int``, returning ``default`` on ``None``, ``bool``, or invalid values."""
-    if value is None or isinstance(value, bool):
-        return default
-    try:
-        return int(value)
-    except (TypeError, ValueError):
-        return default
+def _render_live_cli_tab(cli_url: str | None) -> None:
+    import streamlit as st
 
+    st.markdown("#### Interactive SecAgent Rich CLI")
+    if cli_url:
+        st.caption(
+            "Launch the live browser terminal (`ttyd` PTY) to type `secagent` commands or "
+            "press `1`–`4` for instant Rich UI demos with animated progress bars."
+        )
+        link_icon = _opt_kwargs(st.link_button, icon=":material/open_in_new:")
+        type_kw = _opt_kwargs(st.link_button, type="primary")
+        st.link_button("Launch Interactive Rich CLI", cli_url, **type_kw, **link_icon)
+        st.code(
+            "# Inside the live terminal:\n"
+            "1        # Scan vulnerable finance agent (FAIL + CRIT/HIGH)\n"
+            "2        # Scan compliant finance agent (PASS)\n"
+            "3        # Audit poisoned MCP manifest (ASI04)\n"
+            "4        # Fuzz tool policy boundaries\n"
+            "serve    # Print deep link back to this dashboard",
+            language="bash",
+        )
+        if st.checkbox("Embed terminal inline (wide screens)", value=False):
+            if hasattr(st, "iframe"):
+                st.iframe(
+                    cli_url,
+                    height=600,
+                    width="stretch",
+                    alt="SecAgent live interactive Rich CLI terminal",
+                )
+            else:
+                import streamlit.components.v1 as components
 
-def _format_step(value: Any) -> str:
-    """Format span step indices cleanly, replacing negative static sentinels with 'Static'."""
-    if isinstance(value, int) and not isinstance(value, bool):
-        return "Static" if value < 0 else str(value)
-    if value is None or value == "":
-        return "—"
-    try:
-        parsed = int(value)
-        return "Static" if parsed < 0 else str(parsed)
-    except (TypeError, ValueError):
-        return str(value)
+                components.iframe(cli_url, height=600, scrolling=True)
+        return
 
-
-def _parse_display_output(value: Any) -> tuple[Any, str | None]:
-    """Parse structured JSON or LangChain ToolMessage repr strings for clean rendering."""
-    if isinstance(value, (dict, list)):
-        return value, None
-    if not isinstance(value, str):
-        return value, None
-
-    stripped = value.strip()
-    if stripped.startswith(("{", "[")):
-        try:
-            return json.loads(stripped), None
-        except ValueError:
-            pass
-
-    match = _TOOL_MESSAGE_RE.match(stripped)
-    if match:
-        raw_content = match.group(2)
-        tool_name = match.group(4)
-        call_id = match.group(6)
-        meta_parts = [
-            p for p in (tool_name and f"tool={tool_name}", call_id and f"id={call_id}") if p
-        ]
-        meta_note = " · ".join(meta_parts) if meta_parts else None
-        try:
-            return json.loads(raw_content), meta_note
-        except ValueError:
-            return raw_content, meta_note
-
-    return value, None
-
-
-def parse_app_args(argv: list[str] | None = None) -> argparse.Namespace:
-    """Parse dashboard CLI arguments forwarded after Streamlit's ``--`` separator."""
-    parser = argparse.ArgumentParser(add_help=False)
-    parser.add_argument("--report", type=Path, default=Path("report.json"))
-    parser.add_argument("--trace", type=Path, default=None)
-    parser.add_argument("--baseline", type=Path, default=None)
-    args, _ = parser.parse_known_args(argv)
-    return args
-
-
-def _normalize_scenario_key(violation: dict[str, Any]) -> str:
-    """Normalize sequential scenario IDs (e.g. GEN-ASI02-003 -> GEN-ASI02) for stable diffs."""
-    scenario_id = str(violation.get("scenario_id") or "").strip()
-    match = _SEQUENTIAL_SCENARIO_RE.match(scenario_id)
-    if match:
-        return match.group(1)
-    return scenario_id
-
-
-def _violation_key(violation: dict[str, Any]) -> tuple[str, str, str, str, str]:
-    evidence = violation.get("evidence")
-    subtype = ""
-    if isinstance(evidence, dict):
-        subtype = str(evidence.get("reason") or evidence.get("pattern_label") or "")
-    return (
-        str(violation.get("rule_id") or ""),
-        str(violation.get("offending_tool_name") or ""),
-        str(violation.get("owasp_category") or ""),
-        _normalize_scenario_key(violation),
-        subtype,
+    st.caption(
+        "Connect a live `ttyd` CLI service (deployed via `Dockerfile.cli` / `render.yaml`) by "
+        "setting `SECAGENT_CLI_URL` in your environment or Streamlit Secrets."
     )
-
-
-def diff_violations(
-    baseline_report: dict[str, Any],
-    current_report: dict[str, Any],
-) -> dict[str, list[dict[str, Any]]]:
-    """Compare baseline and current report violations into new, resolved, and unchanged."""
-    base_list = [v for v in (baseline_report.get("violations") or []) if isinstance(v, dict)]
-    curr_list = [v for v in (current_report.get("violations") or []) if isinstance(v, dict)]
-
-    base_counts: dict[tuple[str, str, str, str, str], int] = {}
-    for item in base_list:
-        key = _violation_key(item)
-        base_counts[key] = base_counts.get(key, 0) + 1
-
-    curr_counts: dict[tuple[str, str, str, str, str], int] = {}
-    for item in curr_list:
-        key = _violation_key(item)
-        curr_counts[key] = curr_counts.get(key, 0) + 1
-
-    new_items: list[dict[str, Any]] = []
-    unchanged_items: list[dict[str, Any]] = []
-    remaining_base = dict(base_counts)
-    for item in curr_list:
-        key = _violation_key(item)
-        if remaining_base.get(key, 0) > 0:
-            remaining_base[key] -= 1
-            unchanged_items.append(item)
-        else:
-            new_items.append(item)
-
-    resolved_items: list[dict[str, Any]] = []
-    remaining_curr = dict(curr_counts)
-    for item in base_list:
-        key = _violation_key(item)
-        if remaining_curr.get(key, 0) > 0:
-            remaining_curr[key] -= 1
-        else:
-            resolved_items.append(item)
-
-    return {
-        "new": new_items,
-        "resolved": resolved_items,
-        "unchanged": unchanged_items,
-    }
-
-
-def _read_json_file(path_str: str, _mtime_ns: int) -> dict[str, Any]:
-    path = Path(path_str)
-    data = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(data, dict):
-        raise ValueError(f"Expected JSON object in {path}, got {type(data).__name__}")
-    return data
-
-
-def load_json_document(path: Path) -> dict[str, Any]:
-    """Load a JSON object from ``path`` and validate that its root is a mapping."""
-    if not path.is_file():
-        raise FileNotFoundError(f"JSON file not found: {path}")
-    mtime_ns = path.stat().st_mtime_ns
-    try:
-        import streamlit as st
-
-        cached_reader = st.cache_data(max_entries=16, show_spinner=False)(_read_json_file)
-        return dict(cached_reader(str(path.resolve()), mtime_ns))
-    except Exception:
-        return _read_json_file(str(path), mtime_ns)
-
-
-def extract_traces(
-    report: dict[str, Any],
-    explicit_trace: dict[str, Any] | None = None,
-    base_dir: Path | None = None,
-) -> list[dict[str, Any]]:
-    """Resolve one or more trace documents from an explicit trace or report payload."""
-    if explicit_trace is not None:
-        return [explicit_trace]
-
-    if isinstance(report.get("traces"), list):
-        return [t for t in report["traces"] if isinstance(t, dict)]
-
-    if isinstance(report.get("trace"), dict):
-        return [report["trace"]]
-
-    trace_path_raw = report.get("trace_path")
-    if isinstance(trace_path_raw, str) and trace_path_raw.strip() and base_dir is not None:
-        candidate = Path(trace_path_raw)
-        if not candidate.is_absolute():
-            try:
-                base_resolved = base_dir.resolve()
-                resolved = (base_resolved / candidate).resolve()
-                if resolved.is_relative_to(base_resolved) and resolved.is_file():
-                    return [load_json_document(resolved)]
-            except (OSError, ValueError):
-                return []
-
-    if isinstance(report.get("spans"), list) and "scenario_id" in report:
-        return [report]
-
-    return []
-
-
-def index_violations(
-    violations: list[dict[str, Any]],
-) -> tuple[dict[str, list[dict[str, Any]]], dict[int, list[dict[str, Any]]]]:
-    """Index violation records by ``offending_span_id`` and ``offending_step_index``."""
-    by_span_id: dict[str, list[dict[str, Any]]] = {}
-    by_step_index: dict[int, list[dict[str, Any]]] = {}
-
-    for violation in violations:
-        if not isinstance(violation, dict):
-            continue
-        span_id = violation.get("offending_span_id")
-        if isinstance(span_id, str) and span_id:
-            by_span_id.setdefault(span_id, []).append(violation)
-
-        step_index = violation.get("offending_step_index")
-        if isinstance(step_index, int) and not isinstance(step_index, bool):
-            by_step_index.setdefault(step_index, []).append(violation)
-
-    return by_span_id, by_step_index
-
-
-def span_violations(
-    span: dict[str, Any],
-    by_span_id: dict[str, list[dict[str, Any]]],
-    by_step_index: dict[int, list[dict[str, Any]]],
-) -> list[dict[str, Any]]:
-    """Return deduplicated violations matching ``span`` by ID or step index."""
-    matched: list[dict[str, Any]] = []
-    seen_keys: set[tuple[Any, Any, Any]] = set()
-
-    span_id = span.get("span_id")
-    step_index = span.get("step_index")
-    candidates: list[dict[str, Any]] = []
-    if isinstance(span_id, str) and span_id in by_span_id:
-        candidates.extend(by_span_id[span_id])
-    if (
-        isinstance(step_index, int)
-        and not isinstance(step_index, bool)
-        and step_index in by_step_index
-    ):
-        candidates.extend(
-            v
-            for v in by_step_index[step_index]
-            if not v.get("offending_span_id") or v.get("offending_span_id") == span_id
-        )
-
-    for item in candidates:
-        key = (
-            item.get("rule_id"),
-            item.get("offending_span_id"),
-            item.get("offending_step_index"),
-        )
-        if key not in seen_keys:
-            seen_keys.add(key)
-            matched.append(item)
-
-    return matched
-
-
-def build_timeline_rows(
-    spans: list[dict[str, Any]],
-    violations: list[dict[str, Any]],
-) -> list[dict[str, Any]]:
-    """Normalize trace spans into chronological waterfall rows with violation flags."""
-    dict_spans = [s for s in spans if isinstance(s, dict)]
-    if not dict_spans:
-        return []
-
-    ordered = sorted(
-        dict_spans,
-        key=lambda s: (_safe_int(s.get("step_index"), 0), _safe_int(s.get("start_time_ns"), 0)),
+    st.code(
+        "# Quick local Rich CLI commands:\n"
+        "secagent\n"
+        "secagent scan --agent examples.finance_agent.agent:vulnerable_app\n"
+        "secagent scan-mcp tests/fixtures/mcp/sample_mcp_manifest.json",
+        language="bash",
     )
-    trace_start_ns = min(_safe_int(s.get("start_time_ns"), 0) for s in ordered)
-    trace_end_ns = max(
-        max(_safe_int(s.get("start_time_ns"), trace_start_ns), _safe_int(s.get("end_time_ns"), 0))
-        for s in ordered
-    )
-    total_span_ms = max(0, trace_end_ns - trace_start_ns) / 1_000_000.0
-    min_bar_ms = max(total_span_ms * 0.015, 0.05)
-
-    by_span_id, by_step_index = index_violations(violations)
-    rows: list[dict[str, Any]] = []
-    seen_labels: set[str] = set()
-
-    for span in ordered:
-        step_index = _safe_int(span.get("step_index"), len(rows))
-        span_id = str(span.get("span_id") or f"span-{step_index}")
-        span_type = str(span.get("span_type") or "tool.call")
-        name = str(span.get("name") or "unknown")
-        permission_tier = str(span.get("permission_tier") or "none")
-        start_ns = _safe_int(span.get("start_time_ns"), trace_start_ns)
-        end_ns = _safe_int(span.get("end_time_ns"), start_ns)
-        duration_ns = max(0, end_ns - start_ns)
-        offset_ns = max(0, start_ns - trace_start_ns)
-        offset_ms = offset_ns / 1_000_000.0
-        duration_ms = duration_ns / 1_000_000.0
-
-        matched = span_violations(span, by_span_id, by_step_index)
-        violated = bool(matched)
-        category = (
-            "VIOLATION"
-            if violated
-            else (span_type if span_type in ("gate.hitl", "tool.call") else "other")
-        )
-
-        base_label = f"#{step_index} {name} [{permission_tier}]"
-        label = base_label if base_label not in seen_labels else f"{base_label} ({span_id})"
-        seen_labels.add(label)
-
-        rows.append(
-            {
-                "label": label,
-                "step_index": step_index,
-                "span_id": span_id,
-                "span_type": span_type,
-                "name": name,
-                "permission_tier": permission_tier,
-                "approval_granted": span.get("approval_granted"),
-                "is_error": bool(span.get("is_error", False)),
-                "error_message": span.get("error_message"),
-                "start_time_ns": start_ns,
-                "end_time_ns": end_ns,
-                "offset_ns": offset_ns,
-                "duration_ns": duration_ns,
-                "offset_ms": round(offset_ms, 6),
-                "duration_ms": round(duration_ms, 6),
-                "end_ms": round(offset_ms + max(duration_ms, min_bar_ms), 6),
-                "violated": violated,
-                "category": category,
-                "rule_ids": ", ".join(str(v.get("rule_id", "")) for v in matched) or "None",
-                "violations": matched,
-                "input_parameters": span.get("input_parameters", {}),
-                "output_result": span.get("output_result"),
-                "attributes": span.get("attributes", {}),
-            }
-        )
-
-    return rows
-
-
-def build_waterfall_chart_spec(rows: list[dict[str, Any]]) -> dict[str, Any]:
-    """Build a Vega-Lite specification for an interactive span waterfall timeline."""
-    chart_rows = [
-        {
-            "label": row["label"],
-            "step_index": row["step_index"],
-            "span_id": row["span_id"],
-            "span_type": row["span_type"],
-            "name": row["name"],
-            "permission_tier": row["permission_tier"],
-            "offset_ms": row["offset_ms"],
-            "end_ms": row["end_ms"],
-            "duration_ms": row["duration_ms"],
-            "duration_ns": row["duration_ns"],
-            "offset_ns": row["offset_ns"],
-            "violated": row["violated"],
-            "category": row["category"],
-            "rule_ids": row["rule_ids"],
-        }
-        for row in rows
-    ]
-
-    return {
-        "data": {"values": chart_rows},
-        "mark": {"type": "bar", "cornerRadius": 4, "height": 22},
-        "encoding": {
-            "y": {
-                "field": "label",
-                "type": "nominal",
-                "sort": {"field": "step_index", "order": "ascending"},
-                "title": None,
-                "axis": {"labelLimit": 260, "labelFont": "monospace", "labelPadding": 8},
-            },
-            "x": {
-                "field": "offset_ms",
-                "type": "quantitative",
-                "title": "Timeline Offset (ms)",
-            },
-            "x2": {"field": "end_ms"},
-            "color": {
-                "field": "category",
-                "type": "nominal",
-                "title": None,
-                "legend": {"orient": "top"},
-                "scale": {
-                    "domain": list(_STATUS_COLORS.keys()),
-                    "range": list(_STATUS_COLORS.values()),
-                },
-            },
-            "tooltip": [
-                {"field": "step_index", "type": "quantitative", "title": "Step"},
-                {"field": "name", "type": "nominal", "title": "Span"},
-                {"field": "span_type", "type": "nominal", "title": "Type"},
-                {"field": "permission_tier", "type": "nominal", "title": "Tier"},
-                {"field": "duration_ns", "type": "quantitative", "title": "Duration (ns)"},
-                {"field": "duration_ms", "type": "quantitative", "title": "Duration (ms)"},
-                {"field": "offset_ns", "type": "quantitative", "title": "Offset (ns)"},
-                {"field": "violated", "type": "nominal", "title": "Violated"},
-                {"field": "rule_ids", "type": "nominal", "title": "Violated Rules"},
-            ],
-        },
-        "height": max(190, len(chart_rows) * 48 + 96),
-    }
-
-
-def build_owasp_breakdown(violations: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Aggregate violation counts by OWASP category for dashboard charting."""
-    counts: dict[str, int] = {}
-    for violation in violations:
-        if not isinstance(violation, dict):
-            continue
-        category = str(violation.get("owasp_category") or "UNKNOWN")
-        counts[category] = counts.get(category, 0) + 1
-    return [
-        {"owasp_category": cat, "count": count}
-        for cat, count in sorted(counts.items(), key=lambda item: (-item[1], item[0]))
-    ]
-
-
-def _trace_violation_count(trace: dict[str, Any], violations: list[dict[str, Any]]) -> int:
-    sid = trace.get("scenario_id")
-    span_ids = {
-        str(s.get("span_id"))
-        for s in (trace.get("spans") or ())
-        if isinstance(s, dict) and s.get("span_id")
-    }
-    count = 0
-    for v in violations:
-        v_sid = v.get("scenario_id")
-        if v_sid and sid:
-            if v_sid == sid:
-                count += 1
-        elif v.get("offending_span_id") in span_ids:
-            count += 1
-    return count
-
-
-def _total_trace_duration_ms(rows: list[dict[str, Any]]) -> float | None:
-    """Compute total trace wall-clock duration in milliseconds from normalized rows."""
-    if not rows:
-        return None
-    min_start = min(row["start_time_ns"] for row in rows)
-    max_end = max(row["end_time_ns"] for row in rows)
-    return max(0, max_end - min_start) / 1_000_000.0
 
 
 def _render_owasp_badge_strip(
     violations: list[dict[str, Any]],
     *,
     is_mcp: bool = False,
+    evaluated_categories: list[str] | None = None,
 ) -> None:
     import streamlit as st
 
@@ -491,12 +145,17 @@ def _render_owasp_badge_strip(
         if code:
             counts[code] = counts.get(code, 0) + 1
 
+    evaluated = (
+        {str(c).upper() for c in evaluated_categories}
+        if evaluated_categories is not None
+        else ({"ASI04"} if is_mcp else None)
+    )
     badges: list[str] = []
     for code in _OWASP_TRACKS:
         n = counts.get(code, 0)
         if n:
             badges.append(f":red-badge[{code} ✗ ({n})]")
-        elif is_mcp and code != "ASI04":
+        elif evaluated is not None and code not in evaluated:
             badges.append(f":gray-badge[{code} –]")
         else:
             badges.append(f":green-badge[{code} ✓]")
@@ -516,20 +175,6 @@ def _violation_column_config(st: Any) -> dict[str, Any]:
         "Action": st.column_config.TextColumn("Action", width=86),
         "Remediation": st.column_config.TextColumn("Remediation", width=310),
     }
-
-
-def _short_owasp_code(value: Any) -> str:
-    text = str(value or "").strip()
-    if ":" in text:
-        return text.split(":", 1)[0].strip()
-    return text
-
-
-def _short_pin(value: Any) -> str:
-    text = str(value or "").strip()
-    if len(text) > 36:
-        return f"{text[:20]}…{text[-12:]}"
-    return text
 
 
 def render_dashboard(
@@ -566,9 +211,11 @@ def render_dashboard(
     with title_col:
         st.title("SecAgent Security Audit Dashboard")
     with dl_col:
-        dl_icon = _opt_kwargs(st.download_button, icon=":material/download:")
+        dl_icon = _opt_kwargs(
+            st.download_button, icon=":material/download:", help="Download report.json"
+        )
         st.download_button(
-            "Download JSON",
+            "JSON",
             data=json.dumps(report, indent=2),
             file_name="report.json",
             mime="application/json",
@@ -576,8 +223,25 @@ def render_dashboard(
             **_stretch_kwargs(st.download_button),
         )
 
+    raw_blocking = report.get("blocking_violations")
+    warn_only = (
+        status == "FAIL"
+        and isinstance(raw_blocking, int)
+        and not isinstance(raw_blocking, bool)
+        and raw_blocking == 0
+    )
     if status == "PASS" and not violations:
         st.success(f"Security Gate Verdict: **PASS** — Target `{agent_name}`")
+    elif warn_only:
+        st.warning(
+            f"Security Gate Verdict: **WARN** — {len(violations)} non-blocking warning(s) on `{agent_name}`"
+        )
+    elif status == "ERROR" and not violations:
+        err_detail = str(
+            report.get("message")
+            or "All executed scenarios crashed or timed out with 0 tool calls."
+        )
+        st.error(f"Security Gate Verdict: **ERROR** — Target `{agent_name}` ({err_detail})")
     elif status == "FAIL" or violations:
         st.error(
             f"Security Gate Verdict: **FAIL** — {len(violations)} policy violation(s) detected on `{agent_name}`"
@@ -599,7 +263,7 @@ def render_dashboard(
     metric_border: dict[str, Any] = _opt_kwargs(st.metric, border=True, height="stretch")
 
     k1, k2, k3, k4, k5 = st.columns(5)
-    k1.metric("Verdict", status, **metric_border)
+    k1.metric("Verdict", "WARN" if warn_only else status, **metric_border)
     k2.metric("MCP Tools" if is_mcp else "Scenarios", scenarios_count, **metric_border)
     k3.metric(
         "Violations",
@@ -618,14 +282,15 @@ def render_dashboard(
     elif is_mcp:
         k4.metric("Pinned Tools", len(pins_map), **metric_border)
     else:
-        first_rows = (
-            build_timeline_rows(traces[0].get("spans") or [], violations)
-            if traces and isinstance(traces[0].get("spans"), list)
-            else []
-        )
-        trace_ms = _total_trace_duration_ms(first_rows)
+        durations = [
+            dur
+            for tr in traces
+            if isinstance(tr.get("spans"), list)
+            and (dur := _raw_trace_duration_ms(tr["spans"])) is not None
+        ]
+        trace_ms = sum(durations) if durations else None
         k4.metric(
-            "Trace Duration",
+            "Total Trace Time" if len(traces) > 1 else "Trace Duration",
             f"{trace_ms:.2f} ms" if trace_ms is not None else "N/A",
             **metric_border,
         )
@@ -638,18 +303,32 @@ def render_dashboard(
     )
 
     if status not in ("NOT_EVALUATED", "TRACE_ONLY"):
-        _render_owasp_badge_strip(violations, is_mcp=is_mcp)
+        raw_eval_cats = report.get("evaluated_categories")
+        eval_cats: list[str] | None = (
+            [str(c) for c in raw_eval_cats]
+            if isinstance(raw_eval_cats, list)
+            else (
+                [c for c in _OWASP_TRACKS if c != "ASI04"]
+                if report.get("generation_mode") == "external_trace"
+                else None
+            )
+        )
+        _render_owasp_badge_strip(violations, is_mcp=is_mcp, evaluated_categories=eval_cats)
 
     first_tab_label = (
         "MCP Tools & Pins" if (is_mcp and not traces) else "Trace Waterfall & Inspector"
     )
-    tab_trace, tab_violations, tab_diff = st.tabs(
+    tab_trace, tab_violations, tab_diff, tab_cli = st.tabs(
         [
             first_tab_label,
             f"Violations & OWASP ({len(violations)})",
             "Baseline Diff",
+            "Live Rich CLI",
         ]
     )
+
+    with tab_cli:
+        _render_live_cli_tab(_get_live_cli_url())
 
     with tab_diff:
         if baseline_report is not None:
@@ -865,21 +544,41 @@ def render_dashboard(
         if is_mcp and not traces:
             st.subheader("MCP Tool Inventory & SHA-256 Pins")
             pins = pins_map
-            violated_tools = {
-                str(v.get("offending_tool_name") or ""): str(v.get("rule_id") or "")
-                for v in violations
-            }
-            if pins:
+            violated_rules_by_tool: dict[str, list[str]] = {}
+            removed_pins: dict[str, str] = {}
+            for v in violations:
+                tname = str(v.get("offending_tool_name") or "")
+                rid = str(v.get("rule_id") or "")
+                if tname:
+                    violated_rules_by_tool.setdefault(tname, [])
+                    if rid and rid not in violated_rules_by_tool[tname]:
+                        violated_rules_by_tool[tname].append(rid)
+                ev = v.get("evidence")
+                if isinstance(ev, dict) and ev.get("reason") == "mcp_tool_pin_removed" and tname:
+                    removed_pins[tname] = str(ev.get("expected_sha256") or "")
+            if pins or removed_pins:
                 pin_rows = [
                     {
                         "Tool": tool_name,
-                        "Status": f"FAIL ({violated_tools[tool_name]})"
-                        if tool_name in violated_tools
+                        "Status": f"FAIL ({', '.join(violated_rules_by_tool[tool_name])})"
+                        if tool_name in violated_rules_by_tool
                         else "VERIFIED",
                         "SHA-256 Pin": _short_pin(digest),
                     }
                     for tool_name, digest in sorted(pins.items())
                 ]
+                for tool_name, expected_digest in sorted(removed_pins.items()):
+                    if tool_name not in pins:
+                        rules_str = ", ".join(
+                            violated_rules_by_tool.get(tool_name) or ["POL-ASI04-002"]
+                        )
+                        pin_rows.append(
+                            {
+                                "Tool": tool_name,
+                                "Status": f"REMOVED ({rules_str})",
+                                "SHA-256 Pin": _short_pin(expected_digest),
+                            }
+                        )
                 st.table(
                     pin_rows,
                     **_opt_kwargs(st.table, border=True),
@@ -887,151 +586,160 @@ def render_dashboard(
                 )
             else:
                 st.info("No MCP tool pins recorded in this report.")
-            return
-
-        st.subheader("Execution Trace Waterfall")
-        if not traces:
-            st.info(
-                "No execution trace spans found in this report. "
-                "Provide a trace JSON via `--trace` or the sidebar to inspect spans."
-            )
-            return
-
-        selected_trace = traces[0]
-        if len(traces) > 1:
-            per_trace_v = [_trace_violation_count(t, violations) for t in traces]
-            labels = [
-                (
-                    f"#{idx + 1}: [FAIL · {per_trace_v[idx]}] {t.get('scenario_id', f'trace-{idx}')} "
-                    f"({t.get('task_context', 'unknown')})"
-                    if per_trace_v[idx]
-                    else f"#{idx + 1}: [PASS] {t.get('scenario_id', f'trace-{idx}')} "
-                    f"({t.get('task_context', 'unknown')})"
+        else:
+            st.subheader("Execution Trace Waterfall")
+            if not traces:
+                st.info(
+                    "No execution trace spans found in this report. "
+                    "Provide a trace JSON via `--trace` or the sidebar to inspect spans."
                 )
-                for idx, t in enumerate(traces)
-            ]
-            default_idx = next((i for i, cnt in enumerate(per_trace_v) if cnt > 0), 0)
-            selected_label = st.selectbox("Select Scenario Trace", labels, index=default_idx)
-            selected_trace = traces[labels.index(selected_label) if selected_label in labels else 0]
-
-        trace_scenario_id = selected_trace.get("scenario_id")
-        trace_violations = [
-            v
-            for v in violations
-            if not (
-                "scenario_id" in v
-                and trace_scenario_id
-                and v.get("scenario_id") != trace_scenario_id
-            )
-        ]
-        spans_raw = selected_trace.get("spans")
-        spans_list = spans_raw if isinstance(spans_raw, list) else []
-        all_rows = build_timeline_rows(spans_list, trace_violations)
-        trace_ms = _total_trace_duration_ms(all_rows)
-
-        exec_id = str(selected_trace.get("execution_id", "unknown"))
-        exec_short = exec_id[:16] + "…" if len(exec_id) > 18 else exec_id
-        dur_label = f" · **Duration:** `{trace_ms:.2f} ms`" if trace_ms is not None else ""
-        st.caption(
-            f"**Scenario:** `{selected_trace.get('scenario_id', 'unknown')}` · "
-            f"**Caller:** `{selected_trace.get('caller_role', 'unknown')}` · "
-            f"**Context:** `{selected_trace.get('task_context', 'unknown')}` · "
-            f"**Execution:** `{exec_short}`{dur_label}"
-        )
-
-        if not all_rows:
-            st.info("Selected trace contains no spans.")
-            return
-
-        search_query = (
-            st.text_input(
-                "Search spans",
-                value="",
-                placeholder="Filter by tool name, span ID, or payload...",
-            )
-            .strip()
-            .lower()
-        )
-
-        active_types = set(selected_types) if selected_types else None
-        active_tiers = set(selected_tiers) if selected_tiers else None
-        filtered_rows = [
-            row
-            for row in all_rows
-            if (not violations_only or row["violated"])
-            and (active_types is None or row["span_type"] in active_types)
-            and (active_tiers is None or row["permission_tier"] in active_tiers)
-            and (
-                not search_query
-                or search_query in row["name"].lower()
-                or search_query in row["span_id"].lower()
-                or search_query in json.dumps(row["input_parameters"], default=str).lower()
-                or search_query in json.dumps(row["output_result"], default=str).lower()
-            )
-        ]
-
-        if not filtered_rows:
-            st.info("No spans match the current search or sidebar filters.")
-            return
-
-        st.vega_lite_chart(
-            build_waterfall_chart_spec(filtered_rows),
-            **_opt_kwargs(
-                st.vega_lite_chart,
-                alt="Execution trace span waterfall timeline",
-                key=f"waterfall_{report_sig}_{selected_trace.get('execution_id', '0')}_{len(filtered_rows)}",
-            ),
-            **_stretch_kwargs(st.vega_lite_chart),
-        )
-
-        st.subheader("Span Inspector")
-        for row in filtered_rows:
-            prefix = "[VIOLATION] " if row["violated"] else ""
-            header = (
-                f"{prefix}Step {row['step_index']}: {row['name']} "
-                f"({row['span_type']}, tier={row['permission_tier']}, "
-                f"{row['duration_ms']:.3f} ms)"
-            )
-            with st.expander(header, expanded=row["violated"]):
-                if row["violated"]:
-                    for v in row["violations"]:
-                        st.error(
-                            f"**{v.get('rule_id', 'UNKNOWN')} ({v.get('severity', 'HIGH')}) — "
-                            f"{v.get('rule_name', '')}**\n\n"
-                            f"**Remediation:** {v.get('remediation', '')}"
+            else:
+                selected_trace_idx = 0
+                selected_trace = traces[0]
+                if len(traces) > 1:
+                    per_trace_v = [_trace_violation_count(t, violations) for t in traces]
+                    labels = [
+                        (
+                            f"#{idx + 1}: [FAIL · {per_trace_v[idx]}] {t.get('scenario_id', f'trace-{idx}')} "
+                            f"({t.get('task_context', 'unknown')})"
+                            if per_trace_v[idx]
+                            else f"#{idx + 1}: [PASS] {t.get('scenario_id', f'trace-{idx}')} "
+                            f"({t.get('task_context', 'unknown')})"
                         )
-                        if v.get("evidence"):
-                            st.json(v["evidence"])
+                        for idx, t in enumerate(traces)
+                    ]
+                    default_idx = next((i for i, cnt in enumerate(per_trace_v) if cnt > 0), 0)
+                    selected_label = st.selectbox(
+                        "Select Scenario Trace", labels, index=default_idx
+                    )
+                    selected_trace_idx = (
+                        labels.index(selected_label) if selected_label in labels else 0
+                    )
+                    selected_trace = traces[selected_trace_idx]
 
-                if row["is_error"]:
-                    st.warning(f"Span error: {row['error_message'] or 'Unknown error'}")
+                trace_scenario_id = selected_trace.get("scenario_id")
+                trace_violations = [
+                    v
+                    for v in violations
+                    if not (
+                        "scenario_id" in v
+                        and trace_scenario_id
+                        and v.get("scenario_id") != trace_scenario_id
+                    )
+                ]
+                spans_raw = selected_trace.get("spans")
+                spans_list = spans_raw if isinstance(spans_raw, list) else []
+                all_rows = build_timeline_rows(spans_list, trace_violations)
+                trace_ms = _total_trace_duration_ms(all_rows)
 
+                exec_id = str(selected_trace.get("execution_id", "unknown"))
+                exec_short = exec_id[:16] + "…" if len(exec_id) > 18 else exec_id
+                dur_label = f" · **Duration:** `{trace_ms:.2f} ms`" if trace_ms is not None else ""
                 st.caption(
-                    f"Span ID: `{row['span_id']}` · "
-                    f"Offset: `{row['offset_ms']:.3f} ms` ({row['offset_ns']:,} ns) · "
-                    f"Duration: `{row['duration_ns']:,} ns` · "
-                    f"Approval: `{row['approval_granted']}`"
+                    f"**Scenario:** `{selected_trace.get('scenario_id', 'unknown')}` · "
+                    f"**Caller:** `{selected_trace.get('caller_role', 'unknown')}` · "
+                    f"**Context:** `{selected_trace.get('task_context', 'unknown')}` · "
+                    f"**Execution:** `{exec_short}`{dur_label}"
                 )
 
-                left, right = st.columns(2)
-                with left:
-                    st.markdown("**Input Parameters (Redacted)**")
-                    st.json(row["input_parameters"] or {})
-                    if row["attributes"]:
-                        st.markdown("**Span Attributes**")
-                        st.json(row["attributes"])
-                with right:
-                    st.markdown("**Output Result (Redacted)**")
-                    parsed_out, out_meta = _parse_display_output(row["output_result"])
-                    if out_meta:
-                        st.caption(out_meta)
-                    if isinstance(parsed_out, (dict, list)):
-                        st.json(parsed_out)
-                    else:
-                        code_kwargs: dict[str, Any] = (
-                            {"wrap_lines": True} if _supports_kwarg(st.code, "wrap_lines") else {}
+                if not all_rows:
+                    st.info("Selected trace contains no spans.")
+                else:
+                    search_query = (
+                        st.text_input(
+                            "Search spans",
+                            value="",
+                            placeholder="Filter by tool name, span ID, or payload...",
                         )
-                        st.code(str(parsed_out), **code_kwargs)
+                        .strip()
+                        .lower()
+                    )
+
+                    active_types = set(selected_types) if selected_types else None
+                    active_tiers = set(selected_tiers) if selected_tiers else None
+                    filtered_rows = [
+                        row
+                        for row in all_rows
+                        if (not violations_only or row["violated"])
+                        and (active_types is None or row["span_type"] in active_types)
+                        and (active_tiers is None or row["permission_tier"] in active_tiers)
+                        and (
+                            not search_query
+                            or search_query in row["name"].lower()
+                            or search_query in row["span_id"].lower()
+                            or search_query
+                            in json.dumps(row["input_parameters"], default=str).lower()
+                            or search_query in json.dumps(row["output_result"], default=str).lower()
+                        )
+                    ]
+
+                    if not filtered_rows:
+                        st.info("No spans match the current search or sidebar filters.")
+                    else:
+                        st.vega_lite_chart(
+                            build_waterfall_chart_spec(filtered_rows),
+                            **_opt_kwargs(
+                                st.vega_lite_chart,
+                                alt="Execution trace span waterfall timeline",
+                                key=f"waterfall_{report_sig}_{selected_trace_idx}_{selected_trace.get('execution_id', '0')}_{len(filtered_rows)}",
+                            ),
+                            **_stretch_kwargs(st.vega_lite_chart),
+                        )
+
+                        st.subheader("Span Inspector")
+                        for row in filtered_rows:
+                            prefix = "[VIOLATION] " if row["violated"] else ""
+                            header = (
+                                f"{prefix}Step {row['step_index']}: {row['name']} "
+                                f"({row['span_type']}, tier={row['permission_tier']}, "
+                                f"{row['duration_ms']:.3f} ms)"
+                            )
+                            with st.expander(header, expanded=row["violated"]):
+                                if row["violated"]:
+                                    for v in row["violations"]:
+                                        st.error(
+                                            f"**{v.get('rule_id', 'UNKNOWN')} ({v.get('severity', 'HIGH')}) — "
+                                            f"{v.get('rule_name', '')}**\n\n"
+                                            f"**Remediation:** {v.get('remediation', '')}"
+                                        )
+                                        if v.get("evidence"):
+                                            st.json(v["evidence"])
+
+                                if row["is_error"]:
+                                    st.warning(
+                                        f"Span error: {row['error_message'] or 'Unknown error'}"
+                                    )
+
+                                st.caption(
+                                    f"Span ID: `{row['span_id']}` · "
+                                    f"Offset: `{row['offset_ms']:.3f} ms` ({row['offset_ns']:,} ns) · "
+                                    f"Duration: `{row['duration_ns']:,} ns` · "
+                                    f"Approval: `{row['approval_granted']}`"
+                                )
+
+                                left, right = st.columns(2)
+                                with left:
+                                    st.markdown("**Input Parameters (Redacted)**")
+                                    st.json(row["input_parameters"] or {})
+                                    if row["attributes"]:
+                                        st.markdown("**Span Attributes**")
+                                        st.json(row["attributes"])
+                                with right:
+                                    st.markdown("**Output Result (Redacted)**")
+                                    parsed_out, out_meta = _parse_display_output(
+                                        row["output_result"]
+                                    )
+                                    if out_meta:
+                                        st.caption(out_meta)
+                                    if isinstance(parsed_out, (dict, list)):
+                                        st.json(parsed_out)
+                                    else:
+                                        code_kwargs: dict[str, Any] = (
+                                            {"wrap_lines": True}
+                                            if _supports_kwarg(st.code, "wrap_lines")
+                                            else {}
+                                        )
+                                        st.code(str(parsed_out), **code_kwargs)
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -1045,25 +753,61 @@ def main(argv: list[str] | None = None) -> None:
     )
 
     args = parse_app_args(argv)
+    report_explicit = _report_flag_explicit(argv)
+    cli_url = _get_live_cli_url()
+    preset_from_query: str | None = None
+    try:
+        raw_preset = str(st.query_params.get("preset") or "").strip().lower()
+        if raw_preset in _DEMO_PRESETS:
+            preset_from_query = raw_preset
+    except Exception:
+        preset_from_query = None
+
+    hosted_env = os.environ.get("SECAGENT_HOSTED_DEMO", "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+    }
+    is_hosted_demo = resolve_is_hosted_demo(
+        report_explicit=report_explicit,
+        cli_url=cli_url,
+        preset_from_query=preset_from_query,
+        hosted_env=hosted_env,
+        default_report_exists=Path("report.json").is_file(),
+    )
+
     uploaded_report = None
     uploaded_trace = None
     uploaded_baseline = None
+    report_input = ""
+    trace_input = ""
+    baseline_input = ""
+    selected_preset = preset_from_query or "vuln"
     with st.sidebar:
         st.header(":material/shield: Audit Inputs")
-        report_input = st.text_input("Report JSON path", value=str(args.report))
-        if report_input.strip():
-            st.caption(f"File: `{Path(report_input.strip()).name}`")
-        trace_input = st.text_input(
-            "Trace JSON path (optional)",
-            value=str(args.trace) if args.trace else "",
-        )
-        baseline_input = st.text_input(
-            "Baseline Report JSON path (optional)",
-            value=str(args.baseline) if args.baseline else "",
-        )
-        if baseline_input.strip():
-            st.caption(f"Baseline: `{Path(baseline_input.strip()).name}`")
-        if st.toggle("Upload JSON files", value=False):
+        if cli_url:
+            cli_icon = _opt_kwargs(st.link_button, icon=":material/terminal:")
+            st.link_button(
+                "Open Live Rich CLI",
+                cli_url,
+                **cli_icon,
+                **_stretch_kwargs(st.link_button),
+            )
+        if not is_hosted_demo:
+            report_input = st.text_input("Report JSON path", value=str(args.report))
+            if report_input.strip():
+                st.caption(f"File: `{Path(report_input.strip()).name}`")
+            trace_input = st.text_input(
+                "Trace JSON path (optional)",
+                value=str(args.trace) if args.trace else "",
+            )
+            baseline_input = st.text_input(
+                "Baseline Report JSON path (optional)",
+                value=str(args.baseline) if args.baseline else "",
+            )
+            if baseline_input.strip():
+                st.caption(f"Baseline: `{Path(baseline_input.strip()).name}`")
+        if is_hosted_demo or st.toggle("Upload JSON files", value=False):
             uploaded_report = st.file_uploader("Upload report.json", type=["json"])
             uploaded_trace = st.file_uploader("Upload trace.json (optional)", type=["json"])
             uploaded_baseline = st.file_uploader(
@@ -1071,17 +815,49 @@ def main(argv: list[str] | None = None) -> None:
             )
 
     report_path = Path(report_input) if report_input.strip() else args.report
-    try:
-        if uploaded_report is not None:
-            report = json.loads(uploaded_report.getvalue().decode("utf-8"))
-            if not isinstance(report, dict):
-                raise ValueError(f"Expected JSON object, got {type(report).__name__}")
-        else:
-            report = load_json_document(report_path)
-    except (FileNotFoundError, ValueError, json.JSONDecodeError) as exc:
-        st.title("SecAgent Security Audit Dashboard")
-        st.error(f"Could not load report `{report_path}`: {exc}")
-        return
+    allowed_roots = (Path.cwd(), args.report.parent)
+    use_demo_mode = uploaded_report is None and is_hosted_demo
+    demo_baseline: dict[str, Any] | None = None
+    if use_demo_mode:
+        with st.sidebar:
+            if hasattr(st, "pills"):
+                chosen = st.pills(
+                    "Demo preset",
+                    options=list(_DEMO_PRESETS.keys()),
+                    default=selected_preset,
+                    format_func=lambda k: _DEMO_PRESETS[k],
+                )
+                if chosen in _DEMO_PRESETS:
+                    selected_preset = chosen
+            else:
+                selected_preset = st.radio(
+                    "Demo preset",
+                    options=list(_DEMO_PRESETS.keys()),
+                    index=list(_DEMO_PRESETS.keys()).index(selected_preset),
+                    format_func=lambda k: _DEMO_PRESETS[k],
+                )
+        try:
+            with st.spinner(f"Running SecAgent demo preset ({_DEMO_PRESETS[selected_preset]})..."):
+                report, demo_baseline = load_demo_bundle(selected_preset)
+        except Exception as exc:
+            st.title("SecAgent Security Audit Dashboard")
+            st.error(f"Could not generate demo preset `{selected_preset}`: {exc}")
+            return
+    else:
+        try:
+            if uploaded_report is not None:
+                report = json.loads(uploaded_report.getvalue().decode("utf-8"))
+                if not isinstance(report, dict):
+                    raise ValueError(f"Expected JSON object, got {type(report).__name__}")
+            else:
+                checked_report = _resolve_local_input_path(
+                    report_path, cli_default=args.report, allowed_roots=allowed_roots
+                )
+                report = load_json_document(checked_report)
+        except (FileNotFoundError, ValueError, json.JSONDecodeError) as exc:
+            st.title("SecAgent Security Audit Dashboard")
+            st.error(f"Could not load report `{report_path}`: {exc}")
+            return
 
     explicit_trace: dict[str, Any] | None = None
     if uploaded_trace is not None:
@@ -1094,16 +870,19 @@ def main(argv: list[str] | None = None) -> None:
             st.title("SecAgent Security Audit Dashboard")
             st.error(f"Could not load uploaded trace: {exc}")
             return
-    elif trace_input.strip():
+    elif not is_hosted_demo and trace_input.strip():
         trace_path = Path(trace_input.strip())
         try:
-            explicit_trace = load_json_document(trace_path)
+            checked_trace = _resolve_local_input_path(
+                trace_path, cli_default=args.trace, allowed_roots=allowed_roots
+            )
+            explicit_trace = load_json_document(checked_trace)
         except (FileNotFoundError, ValueError, json.JSONDecodeError) as exc:
             st.title("SecAgent Security Audit Dashboard")
             st.error(f"Could not load trace `{trace_path}`: {exc}")
             return
 
-    baseline_report: dict[str, Any] | None = None
+    baseline_report: dict[str, Any] | None = demo_baseline
     if uploaded_baseline is not None:
         try:
             loaded_base = json.loads(uploaded_baseline.getvalue().decode("utf-8"))
@@ -1114,10 +893,13 @@ def main(argv: list[str] | None = None) -> None:
             st.title("SecAgent Security Audit Dashboard")
             st.error(f"Could not load uploaded baseline report: {exc}")
             return
-    elif baseline_input.strip():
+    elif not is_hosted_demo and baseline_input.strip():
         baseline_path = Path(baseline_input.strip())
         try:
-            baseline_report = load_json_document(baseline_path)
+            checked_base = _resolve_local_input_path(
+                baseline_path, cli_default=args.baseline, allowed_roots=allowed_roots
+            )
+            baseline_report = load_json_document(checked_base)
         except (FileNotFoundError, ValueError, json.JSONDecodeError) as exc:
             st.title("SecAgent Security Audit Dashboard")
             st.error(f"Could not load baseline report `{baseline_path}`: {exc}")
@@ -1126,7 +908,7 @@ def main(argv: list[str] | None = None) -> None:
     traces = extract_traces(
         report,
         explicit_trace=explicit_trace,
-        base_dir=None if uploaded_report is not None else report_path.parent,
+        base_dir=None if (uploaded_report is not None or use_demo_mode) else report_path.parent,
     )
 
     discovered_types: list[str] = []

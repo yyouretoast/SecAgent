@@ -1,0 +1,2 @@
+# Used by Streamlit Community Cloud to install secagent + dashboard + LangGraph demo extras.
+-e .[all]

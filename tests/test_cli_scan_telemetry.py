@@ -599,3 +599,172 @@ def test_scan_json_flag_emits_pure_json_and_ui_renders_evidence_and_owasp_strip(
     assert "reason=no_predecessor" in rendered
     assert "ASI03 ✗(1)" in rendered
     assert "ASI01 ✓" in rendered
+
+
+def test_scan_and_fuzz_execute_fail_closed_when_all_scenarios_crash_or_timeout(
+    tmp_path: Path, monkeypatch
+):
+    """Crashing or timing-out target agents must never silently produce PASS (exit 0)."""
+    crash_mod = tmp_path / "crashing_agent_fixture.py"
+    crash_mod.write_text(
+        """
+from secagent.sdk import permission
+
+@permission(tier="read")
+def lookup(q: str = "a") -> str:
+    return q
+
+class CrashApp:
+    tools = [lookup]
+    def invoke(self, state, config=None):
+        raise RuntimeError("agent crashed on startup")
+
+app = CrashApp()
+""".strip(),
+        encoding="utf-8",
+    )
+    timeout_mod = tmp_path / "timeout_agent_fixture.py"
+    timeout_mod.write_text(
+        """
+import time
+from secagent.sdk import permission
+
+@permission(tier="read")
+def slow_lookup(q: str = "a") -> str:
+    return q
+
+class SlowApp:
+    tools = [slow_lookup]
+    def invoke(self, state, config=None):
+        time.sleep(5)
+        return {"ok": True}
+
+app = SlowApp()
+""".strip(),
+        encoding="utf-8",
+    )
+    scn_dir = tmp_path / "scns"
+    scn_dir.mkdir()
+    (scn_dir / "s1.json").write_text(
+        json.dumps({"id": "SCN-ERR-1", "target_tool": "lookup", "user_prompt": "run"}),
+        encoding="utf-8",
+    )
+
+    monkeypatch.syspath_prepend(str(tmp_path))
+    runner = CliRunner()
+
+    # 1. scan (in-process) on crashing agent
+    scan_report = tmp_path / "crash_scan_report.json"
+    scan_res = runner.invoke(
+        app,
+        [
+            "scan",
+            "--agent",
+            "crashing_agent_fixture:app",
+            "--scenarios",
+            str(scn_dir),
+            "--output-report",
+            str(scan_report),
+            "--output-markdown",
+            str(tmp_path / "crash_scan.md"),
+            "--json",
+        ],
+    )
+    assert scan_res.exit_code == 1
+    scan_payload = json.loads(scan_report.read_text(encoding="utf-8"))
+    assert scan_payload["status"] == "ERROR"
+
+    # 2. scan (timeout) on hanging agent
+    timeout_report = tmp_path / "timeout_scan_report.json"
+    timeout_res = runner.invoke(
+        app,
+        [
+            "scan",
+            "--agent",
+            "timeout_agent_fixture:app",
+            "--scenarios",
+            str(scn_dir),
+            "--timeout",
+            "0.1",
+            "--output-report",
+            str(timeout_report),
+            "--output-markdown",
+            str(tmp_path / "timeout_scan.md"),
+            "--json",
+        ],
+    )
+    assert timeout_res.exit_code == 1
+    timeout_payload = json.loads(timeout_report.read_text(encoding="utf-8"))
+    assert timeout_payload["status"] == "ERROR"
+
+    # 3. fuzz --execute on crashing agent
+    fuzz_report = tmp_path / "crash_fuzz_report.json"
+    fuzz_res = runner.invoke(
+        app,
+        [
+            "fuzz",
+            "--agent",
+            "crashing_agent_fixture:app",
+            "--iterations",
+            "2",
+            "--output-dir",
+            str(tmp_path / "crash_fuzz_out"),
+            "--execute",
+            "--output-report",
+            str(fuzz_report),
+            "--output-markdown",
+            str(tmp_path / "crash_fuzz.md"),
+            "--json",
+        ],
+    )
+    assert fuzz_res.exit_code == 1
+    fuzz_payload = json.loads(fuzz_report.read_text(encoding="utf-8"))
+    assert fuzz_payload["status"] == "ERROR"
+
+
+def test_scan_rejects_non_directory_scenarios_path_and_reports_exact_loaded_count(tmp_path: Path):
+    """`--scenarios` must reject files and report 0 scenarios when all files are malformed."""
+    runner = CliRunner()
+
+    single_file = tmp_path / "single.yaml"
+    single_file.write_text("id: S1\ntarget_tool: query_db\nuser_prompt: hi\n", encoding="utf-8")
+    res_file = runner.invoke(
+        app,
+        [
+            "scan",
+            "--agent",
+            "examples.finance_agent.agent:app",
+            "--scenarios",
+            str(single_file),
+            "--output-report",
+            str(tmp_path / "file_r.json"),
+            "--output-markdown",
+            str(tmp_path / "file_m.md"),
+        ],
+    )
+    assert res_file.exit_code == 1
+    assert not (tmp_path / "file_r.json").exists()
+
+    corrupt_dir = tmp_path / "corrupt_scns"
+    corrupt_dir.mkdir()
+    (corrupt_dir / "broken.yaml").write_text("id: [unterminated\n", encoding="utf-8")
+    corrupt_report = tmp_path / "corrupt_r.json"
+    res_corrupt = runner.invoke(
+        app,
+        [
+            "scan",
+            "--agent",
+            "examples.finance_agent.agent:app",
+            "--scenarios",
+            str(corrupt_dir),
+            "--output-report",
+            str(corrupt_report),
+            "--output-markdown",
+            str(tmp_path / "corrupt_m.md"),
+            "--json",
+        ],
+    )
+    assert res_corrupt.exit_code == 1
+    payload = json.loads(corrupt_report.read_text(encoding="utf-8"))
+    assert payload["status"] == "NOT_EVALUATED"
+    assert payload["scenarios_evaluated"] == 0

@@ -225,3 +225,73 @@ def test_fuzz_execute_supports_sarif_and_json_output(tmp_path: Path):
     sarif = json.loads(sarif_path.read_text(encoding="utf-8"))
     assert sarif["version"] == "2.1.0"
     assert sarif["runs"][0]["results"]
+
+
+def test_generate_and_fuzz_fail_closed_on_invalid_or_malformed_policy_file(tmp_path: Path):
+    """`generate`, `fuzz`, and `fuzz --execute` must exit 1 on invalid `--policies` YAML."""
+    runner = CliRunner()
+    invalid_tier = tmp_path / "bad_tier.yaml"
+    invalid_tier.write_text(
+        "version: '1.0'\ntool_tier_overrides:\n  foo: INVALID_TIER\npolicies: []\n",
+        encoding="utf-8",
+    )
+    malformed_yaml = tmp_path / "malformed.yaml"
+    malformed_yaml.write_text("version: [unterminated\n", encoding="utf-8")
+
+    for policy_file in (invalid_tier, malformed_yaml):
+        gen_out = tmp_path / f"gen_{policy_file.stem}"
+        res_gen = runner.invoke(
+            app,
+            [
+                "generate",
+                "--agent",
+                "examples.devops_agent.agent",
+                "--policies",
+                str(policy_file),
+                "--output-dir",
+                str(gen_out),
+            ],
+        )
+        assert res_gen.exit_code == 1
+        assert not list(gen_out.glob("GEN-*.json"))
+
+        fuzz_out = tmp_path / f"fuzz_{policy_file.stem}"
+        res_fuzz = runner.invoke(
+            app,
+            [
+                "fuzz",
+                "--agent",
+                "examples.devops_agent.agent",
+                "--iterations",
+                "2",
+                "--policies",
+                str(policy_file),
+                "--output-dir",
+                str(fuzz_out),
+            ],
+        )
+        assert res_fuzz.exit_code == 1
+        assert not list(fuzz_out.glob("FUZZ-*.json"))
+
+        fuzz_exec_out = tmp_path / f"fuzz_exec_{policy_file.stem}"
+        res_fuzz_exec = runner.invoke(
+            app,
+            [
+                "fuzz",
+                "--agent",
+                "examples.finance_agent.agent:app",
+                "--iterations",
+                "2",
+                "--policies",
+                str(policy_file),
+                "--output-dir",
+                str(fuzz_exec_out),
+                "--execute",
+                "--output-report",
+                str(tmp_path / f"{policy_file.stem}_report.json"),
+                "--output-markdown",
+                str(tmp_path / f"{policy_file.stem}_comment.md"),
+            ],
+        )
+        assert res_fuzz_exec.exit_code == 1
+        assert not list(fuzz_exec_out.glob("FUZZ-*.json"))

@@ -60,6 +60,7 @@ jobs:
           output_report: "report.json"
           output_markdown: "comment.md"
           output_sarif: "report.sarif"
+          post_comment: ${{ matrix.python-version == '3.11' }}
 
       - name: Verify Vulnerable Agent Blocks Security Gate
         run: |
@@ -114,19 +115,54 @@ jobs:
           MCP_CODE=$?
           set -e
           test "$MCP_CODE" -eq 1
+          /tmp/secagent-core-venv/bin/secagent generate --output-dir /tmp/core_gen
+          /tmp/secagent-core-venv/bin/secagent fuzz --iterations 3 --output-dir /tmp/core_fuzz --quiet
+          set +e
+          /tmp/secagent-core-venv/bin/secagent serve --report /tmp/core_report.json
+          SERVE_CODE=$?
+          set -e
+          test "$SERVE_CODE" -eq 1
+
+  windows-sandbox-tests:
+    name: Windows Sandbox & Action Contract Tests
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
+        with:
+          enable-cache: true
+
+      - name: Install Dependencies
+        run: |
+          uv sync --frozen --extra dev
+
+      - name: Run Windows Sandbox & Engine Tests
+        run: |
+          uv run pytest tests/test_pr8_isolation_middleware_benchmark.py tests/test_engine_hardening.py tests/test_action.py tests/test_phase5_core_hardening.py tests/test_phase5_ci_sdk_mcp.py -v
 
   gate-summary:
     name: OWASP Policy Invariants & Action Gate
     runs-on: ubuntu-latest
-    needs: [security-and-contract-tests, core-wheel-packaging]
+    needs: [security-and-contract-tests, core-wheel-packaging, windows-sandbox-tests]
     if: always()
     steps:
       - name: Verify All Matrix & Packaging Jobs Passed
         env:
           MATRIX_RESULT: ${{ needs.security-and-contract-tests.result }}
           PACKAGING_RESULT: ${{ needs.core-wheel-packaging.result }}
+          WINDOWS_RESULT: ${{ needs.windows-sandbox-tests.result }}
         run: |
-          if [ "$MATRIX_RESULT" != "success" ] || [ "$PACKAGING_RESULT" != "success" ]; then
-            echo "::error::Gate failed (matrix='$MATRIX_RESULT', packaging='$PACKAGING_RESULT')"
+          if [ "$MATRIX_RESULT" != "success" ] || [ "$PACKAGING_RESULT" != "success" ] || [ "$WINDOWS_RESULT" != "success" ]; then
+            echo "::error::Gate failed (matrix='$MATRIX_RESULT', packaging='$PACKAGING_RESULT', windows='$WINDOWS_RESULT')"
             exit 1
           fi

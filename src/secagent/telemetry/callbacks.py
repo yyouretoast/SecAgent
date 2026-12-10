@@ -7,6 +7,7 @@ import json
 import threading
 import time
 import uuid
+import weakref
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
@@ -50,7 +51,7 @@ def _json_value(value: Any) -> Any:
 
 def _input_parameters(value: Any) -> dict[str, Any]:
     if isinstance(value, dict):
-        return _json_safe(value)
+        return {str(k): _json_safe(v) for k, v in value.items()}
     if isinstance(value, str):
         try:
             parsed = json.loads(value)
@@ -89,8 +90,13 @@ def _model_name(serialized: Any, kwargs: dict[str, Any]) -> str:
 
 def _model_input(value: Any, field_name: str) -> dict[str, Any]:
     if isinstance(value, dict):
-        return _json_safe(value)
+        return {str(k): _json_safe(v) for k, v in value.items()}
     return {field_name: _json_value(value)}
+
+
+_VALID_SPAN_TIERS = frozenset({"pure", "read", "write", "pay", "admin", "net", "gate", "none"})
+_ATTACHED_EXPORTERS: weakref.WeakKeyDictionary[Any, set[int]] = weakref.WeakKeyDictionary()
+_ATTACHED_PROCESSORS: weakref.WeakKeyDictionary[Any, set[int]] = weakref.WeakKeyDictionary()
 
 
 def _permission_tier(
@@ -107,7 +113,7 @@ def _permission_tier(
     for candidate in candidates:
         if isinstance(candidate, dict):
             tier = candidate.get("permission_tier") or candidate.get("_secagent_permission_tier")
-            if tier and str(tier) != "none":
+            if tier and str(tier) != "none" and str(tier) in _VALID_SPAN_TIERS:
                 return str(tier)
     from secagent.harness.introspector import resolve_permission_tier
 
@@ -171,9 +177,15 @@ class OTelRuntime:
 
         processors: list[SpanProcessor] = []
         if span_processor is not None:
-            processors.append(span_processor)
+            seen_procs = _ATTACHED_PROCESSORS.setdefault(self.tracer_provider, set())
+            if id(span_processor) not in seen_procs:
+                seen_procs.add(id(span_processor))
+                processors.append(span_processor)
         if span_exporter is not None:
-            processors.append(SimpleSpanProcessor(span_exporter))
+            seen_exps = _ATTACHED_EXPORTERS.setdefault(self.tracer_provider, set())
+            if id(span_exporter) not in seen_exps:
+                seen_exps.add(id(span_exporter))
+                processors.append(SimpleSpanProcessor(span_exporter))
         if tracer_provider is None and not processors:
             self.span_exporter = InMemorySpanExporter()
             processors.append(SimpleSpanProcessor(self.span_exporter))
@@ -250,6 +262,7 @@ class TraceSession:
     _lock: threading.RLock = field(
         default_factory=threading.RLock, init=False, repr=False, compare=False
     )
+    _otel_runtime: Any = field(default=None, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         self.metadata = PIIRedactor.scrub_container(self.metadata)
@@ -305,20 +318,41 @@ class SecAgentTelemetryCallback(BaseCallbackHandler):
     ) -> None:
         self.session = session or TraceSession()
         self.tier_by_tool = dict(tier_by_tool or {})
-        self.otel = OTelRuntime(
-            tracer_provider=tracer_provider,
-            span_processor=span_processor,
-            span_exporter=span_exporter,
-        )
+        if (
+            tracer_provider is None
+            and span_processor is None
+            and span_exporter is None
+            and getattr(self.session, "_otel_runtime", None) is not None
+        ):
+            self.otel = self.session._otel_runtime
+        else:
+            self.otel = OTelRuntime(
+                tracer_provider=tracer_provider,
+                span_processor=span_processor,
+                span_exporter=span_exporter,
+            )
+            if getattr(self.session, "_otel_runtime", None) is None:
+                self.session._otel_runtime = self.otel
         self.span_exporter = self.otel.span_exporter
         self._lock = threading.RLock()
         self._active: dict[str, _ActiveSpan] = {}
+        self._chain_parent_alias: dict[str, str] = {}
         self._last_active: _ActiveSpan | None = None
 
     @property
     def spans(self) -> list[dict[str, Any]]:
         with self.session._lock:
             return [dict(s) for s in self.session.spans]
+
+    def _resolve_parent_run_id(self, parent_run_id: Any) -> str | None:
+        if parent_run_id is None:
+            return None
+        current = str(parent_run_id)
+        seen: set[str] = set()
+        while current in self._chain_parent_alias and current not in seen:
+            seen.add(current)
+            current = self._chain_parent_alias[current]
+        return current
 
     def _start_span(
         self,
@@ -328,14 +362,17 @@ class SecAgentTelemetryCallback(BaseCallbackHandler):
         parent_run_id: Any = None,
     ) -> dict[str, Any]:
         with self._lock:
+            resolved_parent_id = self._resolve_parent_run_id(parent_run_id)
             recorded = self.session.append(span)
-            if parent_run_id:
+            if resolved_parent_id:
                 recorded_snap = self.session.update_span(
-                    recorded, {"parent_span_id": str(parent_run_id)}
+                    recorded, {"parent_span_id": resolved_parent_id}
                 )
             else:
                 recorded_snap = dict(recorded)
-            parent = self._active.get(str(parent_run_id)) if parent_run_id is not None else None
+            parent = (
+                self._active.get(resolved_parent_id) if resolved_parent_id is not None else None
+            )
             otel_span = self.otel.start_span(
                 recorded_snap["name"],
                 start_time_ns=recorded_snap["start_time_ns"],
@@ -348,6 +385,22 @@ class SecAgentTelemetryCallback(BaseCallbackHandler):
                 self._active[str(run_id)] = active_span
             self._last_active = active_span
             return dict(recorded)
+
+    def close_open_spans(self, *, error_message: str | None = None) -> None:
+        """Finalize any active spans left unclosed by an aborted or timed-out run."""
+        with self._lock:
+            remaining = list(self._active.items())
+            self._active.clear()
+            self._chain_parent_alias.clear()
+            self._last_active = None
+        end_ns = time.time_ns()
+        for _, active_span in reversed(remaining):
+            updates: dict[str, Any] = {"end_time_ns": end_ns}
+            if error_message is not None and not active_span.trace_span.get("is_error"):
+                updates["is_error"] = True
+                updates["error_message"] = error_message
+            span = self.session.update_span(active_span.trace_span, updates)
+            self.otel.finish_span(active_span.otel_span, span, end_time_ns=end_ns)
 
     def on_tool_start(
         self,
@@ -526,6 +579,11 @@ class SecAgentTelemetryCallback(BaseCallbackHandler):
     ) -> None:
         """Capture a root chain as an optional enclosing agent span."""
         if parent_run_id is not None:
+            if run_id is not None:
+                with self._lock:
+                    ancestor = self._resolve_parent_run_id(parent_run_id)
+                    if ancestor is not None:
+                        self._chain_parent_alias[str(run_id)] = ancestor
             return
         start_time = time.time_ns()
         self._start_span(
@@ -547,6 +605,9 @@ class SecAgentTelemetryCallback(BaseCallbackHandler):
 
     def on_chain_end(self, outputs: Any, *, run_id: Any = None, **kwargs: Any) -> None:
         """Complete a root agent span with a redacted result."""
+        if run_id is not None:
+            with self._lock:
+                self._chain_parent_alias.pop(str(run_id), None)
         active_span = self._close_if_type(run_id, "agent.run")
         if active_span is None:
             return
@@ -559,6 +620,9 @@ class SecAgentTelemetryCallback(BaseCallbackHandler):
 
     def on_chain_error(self, error: BaseException, *, run_id: Any = None, **kwargs: Any) -> None:
         """Complete a root agent span with redacted error metadata."""
+        if run_id is not None:
+            with self._lock:
+                self._chain_parent_alias.pop(str(run_id), None)
         active_span = self._close_if_type(run_id, "agent.run")
         if active_span is None:
             return

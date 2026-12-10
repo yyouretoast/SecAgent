@@ -1,5 +1,7 @@
 import pytest
-from langchain_core.callbacks import BaseCallbackHandler
+
+pytest.importorskip("langgraph")
+from langchain_core.callbacks import BaseCallbackHandler  # noqa: E402
 
 import examples.finance_agent.agent as finance
 from secagent.harness import ExecutionHarness

@@ -8,7 +8,10 @@ import sys
 from pathlib import Path
 from types import SimpleNamespace
 
-from streamlit.testing.v1 import AppTest
+import pytest
+
+pytest.importorskip("streamlit")
+from streamlit.testing.v1 import AppTest  # noqa: E402
 from typer.testing import CliRunner
 
 from secagent.app import (

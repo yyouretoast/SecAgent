@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import re
 from importlib import resources
 from importlib.resources.abc import Traversable
 from pathlib import Path
@@ -60,7 +59,7 @@ CONDITION_FIELD_TYPES = {
     "toxic_flow": {
         "taint_source_tiers": "tier_list",
         "taint_patterns": "string_list",
-        "sink_tiers": "tier_list",
+        "sink_tiers": "optional_tier_list",
         "sink_tools": "string_list",
         "required_gate": "approval_gate",
         "structural_provenance": "bool",
@@ -78,6 +77,8 @@ CONDITION_FIELD_TYPES = {
         "task_context": "string",
         "forbidden_tiers": "tier_list",
         "forbidden_tools": "string_list",
+        "forbidden_roles": "optional_string_list",
+        "allowed_roles": "optional_string_list",
     },
     "parameter_regex_blocklist": {
         "target_tools": "string_list",
@@ -95,6 +96,7 @@ CONDITION_FIELD_TYPES = {
     "circuit_breaker": {
         "max_total_steps": "positive_int",
         "max_consecutive_identical_tools": "positive_int",
+        "max_model_steps": "positive_int",
     },
     "network_egress_allowlist": {
         "target_tiers": "tier_list",
@@ -113,7 +115,7 @@ CONDITION_FIELD_TYPES = {
 
 RULE_ID_PREFIXES = {
     "goal_hijack": ("POL-ASI01-",),
-    "toxic_flow": ("POL-ASI01-",),
+    "toxic_flow": ("POL-ASI01-", "POL-ASI06-"),
     "predecessor_gate": ("POL-ASI03-",),
     "context_privilege": ("POL-ASI03-",),
     "parameter_regex_blocklist": ("POL-ASI02-", "POL-ASI05-"),
@@ -164,6 +166,16 @@ def _validate_condition_field(policy_id: str, field: str, kind: str, value: Any)
     if kind == "tier_list":
         if not _is_string_list(value):
             raise ValueError(f"Policy {policy_id} field {field} must be a non-empty list of tiers")
+        invalid = sorted(set(value) - PERMISSION_TIERS)
+        if invalid:
+            raise ValueError(
+                f"Policy {policy_id} field {field} contains invalid permission tiers: "
+                f"{', '.join(invalid)}"
+            )
+
+    if kind == "optional_tier_list":
+        if not _is_string_list(value, allow_empty=True):
+            raise ValueError(f"Policy {policy_id} field {field} must be a list of tiers")
         invalid = sorted(set(value) - PERMISSION_TIERS)
         if invalid:
             raise ValueError(
@@ -275,7 +287,8 @@ class PolicyDefinition(BaseModel):
     def validate_condition_shape(self) -> PolicyDefinition:
         if self.id.startswith("POL-ASI"):
             id_category = self.id.split("-", maxsplit=2)[1] if self.id.count("-") >= 2 else ""
-            declared_category = self.owasp_category.split(":", maxsplit=1)[0].strip()
+            raw_cat = self.owasp_category.split(":", maxsplit=1)[0].strip()
+            declared_category = raw_cat.split("-", maxsplit=1)[0].strip()
             if declared_category != id_category:
                 raise ValueError(
                     f"Policy {self.id} owasp_category {declared_category!r} does not match "
@@ -305,6 +318,15 @@ class PolicyDefinition(BaseModel):
 
         for field, value in self.condition.items():
             _validate_condition_field(self.id, field, field_types[field], value)
+
+        if (
+            self.rule_type == "toxic_flow"
+            and not self.condition.get("sink_tiers")
+            and not self.condition.get("sink_tools")
+        ):
+            raise ValueError(
+                f"Policy {self.id} must declare at least one entry in sink_tiers or sink_tools"
+            )
 
         if self.rule_type == "trace_expression":
             from secagent.engine.rules.trace_expression import compile_trace_expression
@@ -337,11 +359,13 @@ class PolicyDefinition(BaseModel):
         }
         pattern_field = pattern_fields.get(self.rule_type)
         if pattern_field:
+            from secagent.engine.rules.trace_expression import validate_regex_safety
+
             patterns = self.condition.get(pattern_field, [])
             for pattern in patterns:
                 try:
-                    re.compile(pattern)
-                except re.error as exc:
+                    validate_regex_safety(pattern, context=f"Policy {self.id} ({pattern_field})")
+                except ValueError as exc:
                     raise ValueError(
                         f"Policy {self.id} contains invalid regex in {pattern_field}: {exc}"
                     ) from exc
@@ -360,12 +384,14 @@ class ToolPoisoningConfig(BaseModel):
     @field_validator("extra_patterns")
     @classmethod
     def validate_extra_patterns(cls, value: dict[str, str]) -> dict[str, str]:
+        from secagent.engine.rules.trace_expression import validate_regex_safety
+
         for label, pattern in value.items():
             if not str(pattern).strip():
                 raise ValueError(f"tool_poisoning pattern '{label}' must not be empty")
             try:
-                re.compile(pattern)
-            except re.error as exc:
+                validate_regex_safety(pattern, context=f"tool_poisoning '{label}'")
+            except ValueError as exc:
                 raise ValueError(f"tool_poisoning pattern '{label}' is invalid: {exc}") from exc
         return value
 
