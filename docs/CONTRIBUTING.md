@@ -70,5 +70,6 @@ For simple invariants, prefer [`trace_expression`](../src/secagent/engine/rules/
    uv run mypy src/secagent
    uv run python scripts/benchmark_eval.py
    uv run python scripts/benchmark_eval.py --corpus
+   uv run python scripts/record_live_regressions.py --verify-only
    ```
 4. Open a pull request against `main` using [`.github/pull_request_template.md`](../.github/pull_request_template.md). Merging requires a passing `OWASP Policy Invariants & Action Gate` CI check and review approval.

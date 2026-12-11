@@ -146,12 +146,13 @@ flowchart TD
 
 | Criterion | Verified Result | Notes / Scope Boundary |
 | :--- | :--- | :--- |
-| **Automated Test Suite** | **560 passed** (`Py 3.11 / 3.12 / 3.13`) | `pytest tests/ -v`, `ruff`, `mypy src/secagent` green |
+| **Automated Test Suite** | **568 passed** (`Py 3.11 / 3.12 / 3.13`) | `pytest tests/ -v`, `ruff`, `mypy src/secagent` green |
 | **Core Wheel Isolation** | **Pass** (zero LangGraph installed) | Verified via CI `Core Wheel Packaging (No LangGraph)` job |
 | **In-Process Policy Eval Latency** | **`< 10 ms`** (eval), **`~1.5 s`** (full scan) | Well under `< 10 s` CI target |
 | **Parallel `--isolate` Latency** | **`~10.6 s`** (`devops_agent`, 12 scenarios) | Bounded `ThreadPoolExecutor` subprocess pool |
 | **Deterministic Regression Suites** | **26 / 26** + **12 / 12** (`--corpus`) | Unit regression suite + synthetic multi-schema OTLP fixtures ([`benchmark_eval.py`](../scripts/benchmark_eval.py)), not a live-LLM accuracy eval |
 | **Live OTLP Trace Eval (`FreightIQ`)** | **10 traces (`34` spans, `2.2 ms`)** | Real `deepseek-v4.1-flash` LangGraph traces ([`tests/fixtures/recorded_freightiq/`](../tests/fixtures/recorded_freightiq/)): `0` benign FPs, `1` text-to-SQL `UNION SELECT` FP trade-off (`POL-ASI02-001`), and documented scheme-less `query` egress boundary |
+| **Live Policy Regressions (`DeepSeek`)** | **6 traces (`30` spans, `0.93 ms`)** | Real `deepseek-v4.1-flash` OTLP traces ([`tests/fixtures/recorded_live_regressions/`](../tests/fixtures/recorded_live_regressions/)): `1/1` benign `PASS` (`0` FPs) + `5/5` real TPs (`POL-ASI03-001`, `POL-ASI03-002`, `POL-ASI06-001`, `POL-ASI08-001`, `POL-ASI10-001`) |
 | **Subprocess Network Block** | Blocks TCP/UDP/DNS/subprocesses/async (optional `--allow-host`) | PEP 578 Python defense-in-depth; use OS containers for hostile native code |
 
 ---

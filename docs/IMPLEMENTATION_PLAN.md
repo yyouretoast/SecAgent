@@ -107,7 +107,7 @@ src/secagent/
 | **Weeks 4–6 (`Oct 26–Nov 15`)** | Harness, sandbox virtualization, generator & fuzzer integration | ✅ Complete | Candidate runs emit redacted traces & cached attack suites |
 | **Week 7 (`Nov 16–22`)** | Policy Engine (`US-4.2`–`US-4.8`), CLI wiring & Streamlit dashboard | ✅ Complete | Full OWASP rule evaluation exits `1` on violating fixtures; `secagent serve` green |
 | **Week 8 (`Nov 23–29`)** | OTLP ingestion, MCP scanner, AST DSL, `--isolate` & `SecAgentGuardrail` | ✅ Complete | Framework-agnostic OTLP/MCP lanes, runtime SDK & core wheel packaging |
-| **Week 9 (`Nov 30–Dec 9`)** | Security hardening (`v0.1.2`), hosted demo, real OTLP schemas & SARIF parity | ✅ Complete | `560` tests, `ruff`, `mypy`, core wheel, recorded FreightIQ OTLP eval & live PR `#62` verified |
+| **Week 9 (`Nov 30–Dec 9`)** | Security hardening (`v0.1.2`), hosted demo, real OTLP schemas & SARIF parity | ✅ Complete | `568` tests, `ruff`, `mypy`, core wheel, `16` live DeepSeek OTLP traces (`FreightIQ` + live regressions) & live PR `#62` verified |
 
 ---
 
@@ -115,7 +115,7 @@ src/secagent/
 
 | Target | Command |
 | :--- | :--- |
-| Full test suite (`560` tests) | `uv run pytest tests/ -v` |
+| Full test suite (`568` tests) | `uv run pytest tests/ -v` |
 | Lint, format & static types | `uv run ruff check . && uv run ruff format --check . && uv run mypy src/secagent` |
 | Deterministic rule & OTLP fixture suites | `uv run python scripts/benchmark_eval.py` and `uv run python scripts/benchmark_eval.py --corpus` |
 | Core-only wheel smoke test | `uv build --wheel` (verified in CI `Core Wheel Packaging (No LangGraph)`) |
