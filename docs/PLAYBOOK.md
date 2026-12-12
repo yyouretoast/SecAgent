@@ -18,7 +18,7 @@
 | **Weeks 4–6** | Harness, Dry-Run Sandbox, Scenario Generator & Fuzzer | ✅ Complete | Introspector, virtualized tools, Pydantic fuzzer & SHA-256 suite cache |
 | **Week 7** | Policy Engine Integration & Audit Dashboard | ✅ Complete | OWASP rule evaluators exit `1` on violating fixtures; Streamlit waterfall & diff UI |
 | **Week 8** | Framework-Agnostic Extensions (OTLP, MCP, AST DSL, Isolation & SDK) | ✅ Complete | `scan --trace`, `scan-mcp`, `trace_expression` DSL, `--isolate`, `SecAgentGuardrail` |
-| **Week 9** | Security Hardening (`v0.1.2`), Real OTLP Schemas, Hosted Demo & Defense | ✅ Complete | `560` tests, deterministic SARIF, `POL-ASI06-002`, FreightIQ OTLP eval, hosted demo, live PR `#62` |
+| **Week 9** | Security Hardening (`v0.1.2`), Real OTLP Schemas, Hosted Demo & Defense | ✅ Complete | `568` tests, deterministic SARIF, `POL-ASI06-002`, `16` live DeepSeek OTLP traces (`FreightIQ` + `5/5` live regression TPs), hosted demo, live PR `#62` |
 
 ---
 
@@ -55,8 +55,8 @@ secagent scan --agent examples.finance_agent.agent:vulnerable_app --output-repor
 
 ### Step 3 — Framework-Agnostic OTLP & MCP Rug-Pull Scan (`~30s`)
 ```bash
-# Framework-agnostic OpenTelemetry OTLP trace audit (no LangGraph needed):
-secagent scan --trace tests/fixtures/otlp/sample_otlp_trace.json
+# Live DeepSeek-v4.1-flash OpenTelemetry OTLP trace audit (no LangGraph needed — 5/5 real TPs, 0 FPs):
+secagent scan --trace tests/fixtures/recorded_live_regressions/
 
 # MCP supply-chain poisoning & Unicode tag audit:
 secagent scan-mcp tests/fixtures/mcp/sample_mcp_manifest.json
@@ -85,4 +85,5 @@ secagent serve --report vuln_report.json --baseline safe_report.json
    uv run mypy src/secagent
    uv run python scripts/benchmark_eval.py
    uv run python scripts/benchmark_eval.py --corpus
+   uv run python scripts/record_live_regressions.py --verify-only
    ```
