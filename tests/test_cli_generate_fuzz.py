@@ -295,3 +295,99 @@ def test_generate_and_fuzz_fail_closed_on_invalid_or_malformed_policy_file(tmp_p
         )
         assert res_fuzz_exec.exit_code == 1
         assert not list(fuzz_exec_out.glob("FUZZ-*.json"))
+
+
+def test_fuzz_validates_and_forwards_allow_host_and_emits_error_report(tmp_path: Path, monkeypatch):
+    """`fuzz` must validate `--allow-host`, forward it to isolated helpers, and write ERROR reports."""
+    import secagent.harness.isolated as isolated_mod
+
+    runner = CliRunner()
+    out_dir = tmp_path / "fuzz_iso"
+
+    res_no_iso = runner.invoke(
+        app,
+        [
+            "fuzz",
+            "--agent",
+            "examples.finance_agent.agent:app",
+            "--allow-host",
+            "api.openai.com",
+            "--output-dir",
+            str(out_dir),
+        ],
+    )
+    assert res_no_iso.exit_code == 1
+    assert "--allow-host" in res_no_iso.stdout
+
+    res_no_block = runner.invoke(
+        app,
+        [
+            "fuzz",
+            "--agent",
+            "examples.finance_agent.agent:app",
+            "--isolate",
+            "--allow-host",
+            "api.openai.com",
+            "--output-dir",
+            str(out_dir),
+        ],
+    )
+    assert res_no_block.exit_code == 1
+    assert "--block-network" in res_no_block.stdout
+
+    captured: dict[str, object] = {}
+
+    def fake_introspect_isolated(*args, **kwargs):
+        captured["introspect_allowed_hosts"] = kwargs.get("allowed_hosts")
+        from secagent.generator import ToolMetadata
+
+        return (
+            [
+                ToolMetadata(
+                    name="query_db",
+                    description="Query DB",
+                    parameters={"sql": "string"},
+                    permission_tier="read",
+                )
+            ],
+            True,
+            "fp",
+        )
+
+    def fake_run_isolated(*args, **kwargs):
+        captured["run_allowed_hosts"] = kwargs.get("allowed_hosts")
+        raise RuntimeError("isolated worker crashed")
+
+    monkeypatch.setattr(isolated_mod, "introspect_isolated", fake_introspect_isolated)
+    monkeypatch.setattr(isolated_mod, "run_isolated_scenarios", fake_run_isolated)
+
+    report_path = tmp_path / "fuzz_err_report.json"
+    md_path = tmp_path / "fuzz_err_comment.md"
+    res_crash = runner.invoke(
+        app,
+        [
+            "fuzz",
+            "--agent",
+            "examples.finance_agent.agent:app",
+            "--iterations",
+            "2",
+            "--isolate",
+            "--block-network",
+            "--allow-host",
+            "api.openai.com",
+            "--execute",
+            "--output-dir",
+            str(out_dir),
+            "--output-report",
+            str(report_path),
+            "--output-markdown",
+            str(md_path),
+        ],
+    )
+    assert res_crash.exit_code == 1
+    assert captured["introspect_allowed_hosts"] == ["api.openai.com"]
+    assert captured["run_allowed_hosts"] == ["api.openai.com"]
+    err_report = json.loads(report_path.read_text(encoding="utf-8"))
+    assert err_report["status"] == "ERROR"
+    assert md_path.is_file()
+    assert "ERROR" in md_path.read_text(encoding="utf-8")

@@ -4,13 +4,13 @@ build-backend = "hatchling.build"
 
 [project]
 name = "secagent"
-version = "0.1.2"
+version = "0.1.3"
 description = "Automated OWASP Security Scanner & GitHub Action for Autonomous AI Agents"
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "Apache-2.0" }
 authors = [
-    { name = "SecAgent Team" }
+    { name = "Yassin Yasser" }
 ]
 keywords = [
     "ai-agents",

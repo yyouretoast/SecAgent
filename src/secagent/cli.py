@@ -1040,7 +1040,11 @@ def scan(
             f"Smoke run prepared {scenarios_count} scenarios; "
             "no runnable agent traces were executed (NOT_EVALUATED)."
         ),
-        fail_on_not_evaluated=bool(agent_entrypoint.strip() or trace is not None),
+        fail_on_not_evaluated=bool(
+            agent_entrypoint.strip()
+            or trace is not None
+            or (scenarios is not None and scenarios_count == 0)
+        ),
     )
     raise typer.Exit(code=exit_code)
 
@@ -1150,8 +1154,13 @@ def fuzz(
 
     effective_quiet = quiet or json_output
     err_console = Console(stderr=True) if json_output else console
-    if (block_network or pass_env) and not isolate:
-        err_console.print("[red]--block-network and --pass-env require --isolate.[/red]")
+    if (block_network or pass_env or allow_host) and not isolate:
+        err_console.print(
+            "[red]--block-network, --allow-host, and --pass-env require --isolate.[/red]"
+        )
+        raise typer.Exit(code=1)
+    if allow_host and not block_network:
+        err_console.print("[red]--allow-host requires --block-network.[/red]")
         raise typer.Exit(code=1)
     if policies != Path("policies/security_rules.yaml") and not policies.is_file():
         err_console.print(f"[red]Policy file not found: {escape_markup(str(policies))}[/red]")
@@ -1189,6 +1198,7 @@ def fuzz(
                 overrides,
                 timeout_s=timeout,
                 block_network=block_network,
+                allowed_hosts=allow_host or (),
                 pass_env=pass_env or (),
             )
         except (RuntimeError, ValueError, json.JSONDecodeError) as exc:
@@ -1237,8 +1247,10 @@ def fuzz(
             sys.stdout.write(json.dumps(scenario_dicts, indent=2) + "\n")
         raise typer.Exit(code=0)
 
-    if (isolate or block_network or pass_env) and not agent_entrypoint.strip():
-        err_console.print("[red]--isolate, --block-network, and --pass-env require --agent.[/red]")
+    if (isolate or block_network or pass_env or allow_host) and not agent_entrypoint.strip():
+        err_console.print(
+            "[red]--isolate, --block-network, --allow-host, and --pass-env require --agent.[/red]"
+        )
         raise typer.Exit(code=1)
 
     from secagent.engine import PolicyEngine, PolicyLoadError, scan_tool_definitions
@@ -1278,11 +1290,17 @@ def fuzz(
         isolate=isolate,
         isolated_runnable=isolated_runnable,
         block_network=block_network,
+        allowed_hosts=allow_host,
         pass_env=pass_env,
         timeout=timeout,
         allow_live_tools=allow_live_tools,
         effective_quiet=effective_quiet,
         err_console=err_console,
+        output_report=output_report,
+        output_markdown=output_markdown,
+        scenarios_count=len(scenario_dicts),
+        generation_mode="schema_fuzz",
+        evaluated_categories=evaluated_categories,
     )
     exit_code = _evaluate_and_emit_reports(
         engine=engine,
@@ -1399,6 +1417,17 @@ def scan_mcp_cmd(
         }
         output_report.parent.mkdir(parents=True, exist_ok=True)
         output_report.write_text(json.dumps(report, indent=2), encoding="utf-8")
+        if output_markdown is not None:
+            output_markdown.parent.mkdir(parents=True, exist_ok=True)
+            output_markdown.write_text(
+                _format_markdown_report(
+                    report,
+                    agent_name=str(manifest),
+                    scenarios_evaluated=0,
+                    report_path=str(output_report),
+                ),
+                encoding="utf-8",
+            )
         if json_output:
             sys.stdout.write(json.dumps(report, indent=2) + "\n")
         else:

@@ -3,7 +3,7 @@
 | Field | Value |
 | :--- | :--- |
 | **Program** | DEPI Agentic AI Track Capstone (~2-month delivery / 9 active weeks, `2026-10-05` – `2026-12-08`, repo init `2026-09-22`, 5 engineers) |
-| **Status** | **Delivered & Verified (`v0.1.2`)** |
+| **Status** | **Delivered & Verified (`v0.1.3`)** |
 | **Stack** | Python 3.11+, Pydantic v2, OpenTelemetry SDK, Typer, Rich, optional LangGraph & Streamlit |
 | **Related Docs** | [RFC-001](RFC-001-architecture.md) · [User Stories](USER_STORIES.md) · [Playbook](PLAYBOOK.md) · [README](../README.md) |
 
@@ -115,7 +115,7 @@ src/secagent/
 
 | Target | Command |
 | :--- | :--- |
-| Full test suite (`568` tests) | `uv run pytest tests/ -v` |
+| Full test suite (`569` tests) | `uv run pytest tests/ -v` |
 | Lint, format & static types | `uv run ruff check . && uv run ruff format --check . && uv run mypy src/secagent` |
 | Deterministic rule & OTLP fixture suites | `uv run python scripts/benchmark_eval.py` and `uv run python scripts/benchmark_eval.py --corpus` |
 | Core-only wheel smoke test | `uv build --wheel` (verified in CI `Core Wheel Packaging (No LangGraph)`) |

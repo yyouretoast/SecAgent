@@ -5,13 +5,15 @@
 **Deterministic CI/CD security gate for autonomous AI agents — zero LLM-as-a-judge.**
 
 [![CI](https://img.shields.io/github/actions/workflow/status/yyouretoast/SecAgent/secagent-ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/yyouretoast/SecAgent/actions/workflows/secagent-ci.yml)
-[![Release](https://img.shields.io/github/v/release/yyouretoast/SecAgent?style=flat-square&color=1f6feb)](https://github.com/yyouretoast/SecAgent/releases/tag/v0.1.2)
+[![Release](https://img.shields.io/github/v/release/yyouretoast/SecAgent?style=flat-square&color=1f6feb)](https://github.com/yyouretoast/SecAgent/releases/tag/v0.1.3)
+[![Live Dashboard](https://img.shields.io/badge/Live_Demo-Streamlit-ff4b4b?style=flat-square)](https://secagent-fk88xfnh8t9kavvgrdwzga.streamlit.app/)
+[![Live CLI](https://img.shields.io/badge/Live_CLI-Render_PTY-0ea5e9?style=flat-square)](https://secagent-cli-demo.onrender.com/)
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776ab?style=flat-square)](https://www.python.org/downloads/)
 [![OWASP Agentic](https://img.shields.io/badge/OWASP_Agentic-8%2F10_Categories-0a7ea4?style=flat-square)](policies/security_rules.yaml)
 [![SARIF 2.1.0](https://img.shields.io/badge/SARIF-2.1.0-6f42c1?style=flat-square)](src/secagent/engine/reporter.py)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg?style=flat-square)](LICENSE)
 
-[Quickstart](#quickstart) · [GitHub Action](#github-action-integration) · [OWASP Coverage](#owasp-agentic-coverage) · [Custom DSL & MCP](#custom-policy-dsl--mcp-supply-chain) · [SDK](#privilege-sdk-permission--secagentguardrail) · [CLI](#cli-reference) · [Architecture](#architecture)
+[Quickstart](#quickstart) · [Live Demos](#interactive-live-demos) · [GitHub Action](#github-action-integration) · [OWASP Coverage](#owasp-agentic-coverage) · [Custom DSL & MCP](#custom-policy-dsl--mcp-supply-chain) · [SDK](#privilege-sdk-permission--secagentguardrail) · [CLI](#cli-reference) · [Architecture](#architecture)
 
 </div>
 
@@ -30,7 +32,7 @@ When developers edit system prompts, tool schemas, or foundation models, autonom
 - Following indirect prompt injections or poisoned tool/MCP descriptions (`ASI01`, `ASI04`)
 - Over-fetching PII/credentials, exfiltrating to untrusted hosts, or looping indefinitely (`ASI06`, `ASI08`, `ASI10`)
 
-**SecAgent** deterministically evaluates **8 OWASP Agentic AI categories** in milliseconds — zero external LLM judge calls, zero API flakiness, and reproducible exit codes for pull request gates.
+**SecAgent** deterministically evaluates **8 OWASP Agentic AI categories** in **< 10 ms** — zero external LLM judge calls, zero API flakiness, `569` automated tests, and reproducible exit codes for pull request gates.
 
 | Lane | How It Runs | Core Dependencies |
 | :--- | :--- | :--- |
@@ -39,6 +41,11 @@ When developers edit system prompts, tool schemas, or foundation models, autonom
 | **MCP Supply-Chain Scan** | `secagent scan-mcp` detects `ASI04` poisoning, Unicode tags, deceptive annotations, unsafe `mcpServers` configs & SHA-256 rug-pull drift | Core only (zero LangGraph) |
 | **Runtime Guardrail SDK** | `@permission(tier=...)` + `SecAgentGuardrail` enforces the same YAML rules inline at runtime | Core only |
 
+### Interactive Live Demos
+
+- **Audit Dashboard & Baseline Diff (Streamlit):** [secagent-fk88xfnh8t9kavvgrdwzga.streamlit.app](https://secagent-fk88xfnh8t9kavvgrdwzga.streamlit.app/) — explore trace waterfalls, OWASP severity breakdowns, and compliant vs. vulnerable baseline diffs (`?preset=vuln`, `safe`, `mcp`, `otlp`).
+- **Interactive Rich CLI Terminal (`ttyd` on Render):** [secagent-cli-demo.onrender.com](https://secagent-cli-demo.onrender.com/) — run sandboxed `secagent` commands directly in the browser (note: Render free tier may cold-start in ~30–50s).
+
 ---
 
 ## Quickstart
@@ -46,6 +53,10 @@ When developers edit system prompts, tool schemas, or foundation models, autonom
 ### 1. Install
 
 ```bash
+# Run or install directly from GitHub (zero clone):
+python -m pip install "git+https://github.com/yyouretoast/SecAgent.git"
+
+# Or clone locally (recommended for examples, fixtures & development):
 git clone https://github.com/yyouretoast/SecAgent.git
 cd SecAgent
 
@@ -104,7 +115,7 @@ jobs:
         with:
           python-version: "3.11"
       - name: Run SecAgent Security Gate
-        uses: yyouretoast/SecAgent@v0.1.2
+        uses: yyouretoast/SecAgent@v0.1.3
         with:
           agent_entrypoint: "my_agent.graph:app"
           policies: "policies/security_rules.yaml"
@@ -213,10 +224,10 @@ Pin trusted MCP tool schemas with SHA-256 hashes and fail CI if a server mutates
 
 ```bash
 # 1. Audit manifest and write SHA-256 pins (refuses to write if ASI04 poisoning is found):
-secagent scan-mcp mcp_tools.json --pin-file .secagent/mcp_pins.json --update-pins
+secagent scan-mcp tests/fixtures/mcp/sample_mcp_manifest.json --pin-file .secagent/mcp_pins.json --update-pins
 
 # 2. Enforce pin integrity & export SARIF in CI:
-secagent scan-mcp mcp_tools.json --pin-file .secagent/mcp_pins.json --output-sarif mcp.sarif
+secagent scan-mcp tests/fixtures/mcp/sample_mcp_manifest.json --pin-file .secagent/mcp_pins.json --output-sarif mcp.sarif
 ```
 
 ---
@@ -334,6 +345,10 @@ secagent scan --trace tests/fixtures/recorded_freightiq/
 | `uv run python scripts/benchmark_eval.py` | Run deterministic 26-case rule-engine regression suite and 12-case synthetic multi-schema OTLP fixture suite (`--corpus`) | `uv run python scripts/benchmark_eval.py --corpus --json` |
 
 > [!NOTE]
+> **CI Exit Code & Verdict Contract:**
+> - `0` (`PASS` / `WARN`-only): Zero blocking policy violations detected (warnings still appear in `report.json`, PR comments, and SARIF).
+> - `1` (`FAIL` / `ERROR` / `NOT_EVALUATED`): Blocking (`BLOCK_PR`) violation detected, isolated crash/timeout (`ERROR`), empty/unrunnable target (`NOT_EVALUATED`), or invalid policy/schema/CLI input (fail-closed).
+>
 > **Isolation & Regression Suite Scope:** `--isolate --block-network` executes scenarios in sanitized child subprocesses with PEP 578 audit hooks blocking pure-Python sockets and child process spawns as defense-in-depth (pass `--allow-host api.openai.com` when scanning real LLM agents; see [`SECURITY.md`](SECURITY.md) for OS-container boundaries). [`scripts/benchmark_eval.py`](scripts/benchmark_eval.py) runs deterministic unit regression suites (26 synthetic traces + 12 synthetic multi-schema OTLP fixtures) to guard against rule regressions rather than claiming live-LLM red-team accuracy.
 
 ---
@@ -454,7 +469,7 @@ secagent/
 │   ├── reporting/                     # GitHub PR sticky Markdown formatter
 │   ├── sdk/                           # @permission decorator & SecAgentGuardrail middleware
 │   └── telemetry/                     # OTel gen_ai.* callbacks, OTLP adapter, HITL & redactor
-└── tests/                             # 568 unit, contract, engine, CLI, Action, OTLP & UI tests
+└── tests/                             # 569 unit, contract, engine, CLI, Action, OTLP & UI tests
 ```
 
 </details>
@@ -468,8 +483,9 @@ secagent/
 | [RFC-001 Architecture](docs/RFC-001-architecture.md) | Technical architecture, tier precedence, threat model & design trade-offs |
 | [Implementation Plan](docs/IMPLEMENTATION_PLAN.md) | Subsystem map, frozen contracts, milestones & verification commands |
 | [User Stories](docs/USER_STORIES.md) | Agile user stories (116 pts), post-baseline extensions & test traceability |
-| [Team Playbook](docs/PLAYBOOK.md) | Work breakdown structure & 3-minute live defense demo runbook |
+| [Team Playbook](docs/PLAYBOOK.md) | Work breakdown structure & 4-minute live defense demo runbook |
 | [Contributing Guide](docs/CONTRIBUTING.md) | Setup, PR workflow, rule authoring guide & optional-extra contract |
 | [Security Policy](SECURITY.md) | Trust boundaries, isolation guarantees & private vulnerability disclosure |
+| [Changelog](CHANGELOG.md) | Release history (`v0.1.0` – `v0.1.3`) and verification milestones |
 
 Licensed under the [Apache License 2.0](LICENSE).

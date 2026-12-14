@@ -768,3 +768,20 @@ def test_scan_rejects_non_directory_scenarios_path_and_reports_exact_loaded_coun
     payload = json.loads(corrupt_report.read_text(encoding="utf-8"))
     assert payload["status"] == "NOT_EVALUATED"
     assert payload["scenarios_evaluated"] == 0
+
+    no_agent_report = tmp_path / "corrupt_no_agent.json"
+    res_no_agent = runner.invoke(
+        app,
+        [
+            "scan",
+            "--scenarios",
+            str(corrupt_dir),
+            "--output-report",
+            str(no_agent_report),
+            "--output-markdown",
+            str(tmp_path / "corrupt_no_agent.md"),
+            "--json",
+        ],
+    )
+    assert res_no_agent.exit_code == 1
+    assert json.loads(no_agent_report.read_text(encoding="utf-8"))["status"] == "NOT_EVALUATED"

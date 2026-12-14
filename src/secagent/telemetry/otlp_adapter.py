@@ -217,10 +217,6 @@ def _extract_indexed_objects(attrs: Mapping[str, Any], prefix: str) -> list[dict
     return [grouped[idx] for idx in sorted(grouped, key=int)]
 
 
-def _extract_openinference_messages(attrs: Mapping[str, Any], prefix: str) -> list[dict[str, Any]]:
-    return _extract_indexed_objects(attrs, prefix)
-
-
 def _topo_sort_spans(spans: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Sort spans by start_time_ns, ordering parents before children on equal timestamps."""
     by_id = {str(s["span_id"]): s for s in spans if s.get("span_id")}

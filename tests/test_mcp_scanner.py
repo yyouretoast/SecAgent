@@ -306,15 +306,26 @@ def test_scan_mcp_reports_include_evaluated_categories_and_developer_override_re
 
     runner = CliRunner()
 
-    # 1. Empty manifest NOT_EVALUATED JSON report includes evaluated_categories
+    # 1. Empty manifest NOT_EVALUATED JSON report includes evaluated_categories and emits markdown
     empty_m = tmp_path / "empty.json"
     empty_m.write_text("{}", encoding="utf-8")
+    empty_md = tmp_path / "empty_comment.md"
     r_empty = runner.invoke(
         app,
-        ["scan-mcp", str(empty_m), "--output-report", str(tmp_path / "empty_r.json"), "--json"],
+        [
+            "scan-mcp",
+            str(empty_m),
+            "--output-report",
+            str(tmp_path / "empty_r.json"),
+            "--output-markdown",
+            str(empty_md),
+            "--json",
+        ],
     )
     assert r_empty.exit_code == 1
     assert json.loads(r_empty.stdout)["evaluated_categories"] == ["ASI04"]
+    assert empty_md.is_file()
+    assert "NOT_EVALUATED" in empty_md.read_text(encoding="utf-8")
 
     # 2. Normal evaluated scan-mcp JSON report includes evaluated_categories
     clean_m = tmp_path / "clean.json"

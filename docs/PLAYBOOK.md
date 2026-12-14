@@ -3,7 +3,7 @@
 | Field | Value |
 | :--- | :--- |
 | **Program** | Graduation Project Capstone (DEPI Agentic AI Track) |
-| **Status** | **Delivered & Verified (`v0.1.2`)** |
+| **Status** | **Delivered & Verified (`v0.1.3`)** |
 | **Team** | 5 Engineers (4–6 hours/week each across ~2 months / 9 active weeks, `2026-10-05` – `2026-12-08`, repo init `2026-09-22`) |
 | **Deliverable** | Deterministic GitHub Action, CLI, MCP scanner, runtime SDK & local Streamlit dashboard |
 | **Companion Docs** | [RFC-001](RFC-001-architecture.md) · [Implementation Plan](IMPLEMENTATION_PLAN.md) · [User Stories (116 pts)](USER_STORIES.md) · [Contributing](CONTRIBUTING.md) |
@@ -31,12 +31,12 @@ Each engineer owned a discrete subsystem behind typed, frozen contracts:
 | **Student 1** · Harness & SDK Lead | [`harness/`](../src/secagent/harness/), [`sdk/`](../src/secagent/sdk/), [`examples/`](../examples/) | [US-1.1](USER_STORIES.md#us-11-multi-strategy-dynamic-tool-introspection) – [US-1.5](USER_STORIES.md#us-15-reference-agent-fixtures-finance-devops-support) (26 pts) | Introspector, `@permission`, dry-run sandbox, `ExecutionHarness`, reference fixtures |
 | **Student 2** · Generator Lead | [`generator/`](../src/secagent/generator/) | [US-3.1](USER_STORIES.md#us-31-7-category-owasp-attack-vector-synthesizer) – [US-3.3](USER_STORIES.md#us-33-deterministic-seeding--test-suite-caching) (16 pts) | 7-category synthesizer, `SchemaDirectedFuzzer`, AST-fingerprinted SHA-256 cache |
 | **Student 3** · Telemetry Lead | [`telemetry/`](../src/secagent/telemetry/) | [US-2.1](USER_STORIES.md#us-21-opentelemetry-genai-callback-interceptor) – [US-2.4](USER_STORIES.md#us-24-trace-exporter--schema-draft-2020-12-validation) (18 pts) | Thread-safe OTel `gen_ai.*` callbacks, HITL normalizer, recursive PII redactor, schema validator |
-| **Student 4** · Policy Engine Lead | [`engine/`](../src/secagent/engine/) | [US-4.1](USER_STORIES.md#us-41-policy-ruleset-loader--schema-validator) – [US-4.8](USER_STORIES.md#us-48-structured-violation-record--remediation-generator) (32 pts) | Strict Pydantic `PolicyLoader`, 9 trace rule evaluators (10 YAML rules) & SARIF 2.1.0 reporter |
-| **Student 5** · Action, CLI & UI Lead | [`action.yml`](../action.yml), [`cli.py`](../src/secagent/cli.py), [`app.py`](../src/secagent/app.py), [`reporting/`](../src/secagent/reporting/) | [US-5.1](USER_STORIES.md#us-51-cli-scan-command-pipeline-orchestration) – [US-5.5](USER_STORIES.md#us-55-interactive-streamlit-audit-dashboard-apppy) (24 pts) | Typer CLI, Rich UI, sticky PR Markdown formatter, composite Action, Streamlit `--baseline` diff UI |
+| **Student 4** · Policy Loader & ASI01 Lead | [`engine/loader.py`](../src/secagent/engine/loader.py), [`goal_hijack.py`](../src/secagent/engine/rules/goal_hijack.py) | [US-4.1](USER_STORIES.md#us-41-policy-ruleset-loader--schema-validator) (story baseline 32 pts) | Strict Pydantic `PolicyLoader`, `ASI01` Goal Hijack baseline |
+| **Student 5** · Lead · Engine, Action, CLI & UI | [`engine/`](../src/secagent/engine/), [`action.yml`](../action.yml), [`cli.py`](../src/secagent/cli.py), [`app.py`](../src/secagent/app.py), [`reporting/`](../src/secagent/reporting/) | [US-4.2](USER_STORIES.md#us-42-predecessor-hitl-gate-enforcement-verifier-pol-asi03-001)–[US-5.5](USER_STORIES.md#us-55-interactive-streamlit-audit-dashboard-apppy) (merged scope) | PolicyEngine rule evaluators, AST DSL, SARIF 2.1.0, Typer/Rich CLI, Action, Streamlit `--baseline` UI |
 
 ---
 
-## 3. 3-Minute Capstone Defense Demo Runbook
+## 3. 4-Minute Capstone Defense Demo Runbook (`15:00 + 10:00`)
 
 Run these exact steps in order during the live defense walkthrough:
 

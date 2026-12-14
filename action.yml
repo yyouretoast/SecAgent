@@ -1,6 +1,6 @@
 name: "SecAgent Security Scan"
 description: "Run invariant security checks on autonomous AI agent execution traces in CI/CD"
-author: "SecAgent Team"
+author: "Yassin Yasser"
 
 branding:
   icon: "shield"
@@ -170,10 +170,30 @@ runs:
         export PYTHONPATH="${WORK_DIR}${PYTHONPATH:+${PP_SEP}${PYTHONPATH}}"
         INPUT_AGENT_ENTRYPOINT="${INPUT_AGENT_ENTRYPOINT#"${INPUT_AGENT_ENTRYPOINT%%[![:space:]]*}"}"
         INPUT_AGENT_ENTRYPOINT="${INPUT_AGENT_ENTRYPOINT%"${INPUT_AGENT_ENTRYPOINT##*[![:space:]]}"}"
+        INPUT_SCENARIOS="${INPUT_SCENARIOS#"${INPUT_SCENARIOS%%[![:space:]]*}"}"
+        INPUT_SCENARIOS="${INPUT_SCENARIOS%"${INPUT_SCENARIOS##*[![:space:]]}"}"
+        INPUT_TRACE="${INPUT_TRACE#"${INPUT_TRACE%%[![:space:]]*}"}"
+        INPUT_TRACE="${INPUT_TRACE%"${INPUT_TRACE##*[![:space:]]}"}"
         INPUT_MCP_MANIFEST="${INPUT_MCP_MANIFEST#"${INPUT_MCP_MANIFEST%%[![:space:]]*}"}"
         INPUT_MCP_MANIFEST="${INPUT_MCP_MANIFEST%"${INPUT_MCP_MANIFEST##*[![:space:]]}"}"
+        INPUT_ALLOW_HOSTS="${INPUT_ALLOW_HOSTS#"${INPUT_ALLOW_HOSTS%%[![:space:]]*}"}"
+        INPUT_ALLOW_HOSTS="${INPUT_ALLOW_HOSTS%"${INPUT_ALLOW_HOSTS##*[![:space:]]}"}"
+        INPUT_PASS_ENV="${INPUT_PASS_ENV#"${INPUT_PASS_ENV%%[![:space:]]*}"}"
+        INPUT_PASS_ENV="${INPUT_PASS_ENV%"${INPUT_PASS_ENV##*[![:space:]]}"}"
         ISOLATE_NORM="$(printf '%s' "$INPUT_ISOLATE" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
         BLOCK_NET_NORM="$(printf '%s' "$INPUT_BLOCK_NETWORK" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+        if [ -n "$INPUT_MCP_MANIFEST" ] && {
+          [ -n "$INPUT_AGENT_ENTRYPOINT" ] ||
+          [ -n "$INPUT_SCENARIOS" ] ||
+          [ -n "$INPUT_TRACE" ] ||
+          [ "$ISOLATE_NORM" = "true" ] ||
+          [ "$BLOCK_NET_NORM" = "true" ] ||
+          [ -n "$INPUT_ALLOW_HOSTS" ] ||
+          [ -n "$INPUT_PASS_ENV" ];
+        }; then
+          echo "::error::mcp_manifest cannot be combined with agent_entrypoint, scenarios, trace, isolate, block_network, allow_hosts, or pass_env." >&2
+          exit 1
+        fi
         rm -f "$INPUT_OUTPUT_REPORT" "$INPUT_OUTPUT_MARKDOWN"
         if [ -n "$INPUT_OUTPUT_SARIF" ]; then
           rm -f "$INPUT_OUTPUT_SARIF"

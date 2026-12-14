@@ -25,7 +25,7 @@ from secagent import __version__
 from secagent.ui import render_welcome_banner
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_DASHBOARD_URL = "https://secagent.streamlit.app"
+DEFAULT_DASHBOARD_URL = "https://secagent-fk88xfnh8t9kavvgrdwzga.streamlit.app"
 COMMAND_TIMEOUT_SECONDS = 45
 IDLE_TIMEOUT_SECONDS = int(os.environ.get("SECAGENT_DEMO_IDLE_TIMEOUT", "600") or "600")
 
