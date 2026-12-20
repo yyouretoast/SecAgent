@@ -431,6 +431,7 @@ secagent/
 ├── .streamlit/
 │   └── config.toml                    # Streamlit theme & hosted runtime configuration
 ├── .github/
+│   ├── CODEOWNERS                     # Required maintainer review for critical paths
 │   ├── ISSUE_TEMPLATE/                # Bug report & feature request issue forms
 │   ├── workflows/secagent-ci.yml      # Py 3.11–3.13 matrix, wheel smoke test & Action gate
 │   ├── dependabot.yml                 # Lockfile-only uv & GitHub Actions dependency updates
@@ -486,6 +487,8 @@ secagent/
 | [Team Playbook](docs/PLAYBOOK.md) | Work breakdown structure & 4-minute live defense demo runbook |
 | [Contributing Guide](docs/CONTRIBUTING.md) | Setup, PR workflow, rule authoring guide & optional-extra contract |
 | [Security Policy](SECURITY.md) | Trust boundaries, isolation guarantees & private vulnerability disclosure |
+| [Code of Conduct](CODE_OF_CONDUCT.md) | Community standards & Contributor Covenant v2.1 guidelines |
+| [Support Guide](SUPPORT.md) | Where to ask questions, report bugs & request features |
 | [Changelog](CHANGELOG.md) | Release history (`v0.1.0` – `v0.1.3`) and verification milestones |
 
 Licensed under the [Apache License 2.0](LICENSE).

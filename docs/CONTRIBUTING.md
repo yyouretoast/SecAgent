@@ -11,6 +11,7 @@ Thank you for contributing to SecAgent. This guide covers local setup, architect
 3. **Deterministic CI:** All unit, contract, and benchmark checks must run deterministically with zero external LLM API keys or network dependencies.
 4. **Type & Quality Discipline:** Public functions require type annotations. All PRs must pass `pytest`, `ruff check`, `ruff format --check`, `mypy src/secagent`, and `scripts/benchmark_eval.py`.
 5. **Security Disclosures:** Report suspected vulnerabilities in SecAgent privately via [SECURITY.md](../SECURITY.md).
+6. **Community & Support:** Follow our [Code of Conduct](../CODE_OF_CONDUCT.md); for usage questions or issue triage guidance, see [SUPPORT.md](../SUPPORT.md).
 
 ---
 

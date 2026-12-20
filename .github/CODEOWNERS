@@ -1,0 +1,30 @@
+# Code Owners for SecAgent
+# https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/customizing-your-repository/about-code-owners
+#
+# Rules are evaluated top-to-bottom; the last matching pattern wins.
+# These paths control CI/CD supply chain, security contracts, packaging,
+# and AI-agent / contributor guardrails, so changes require maintainer review.
+
+# Repository governance, workflows, Dependabot, and templates
+/.github/                   @yyouretoast
+
+# Composite GitHub Action & container/deploy definitions
+/action.yml                 @yyouretoast
+/Dockerfile.cli             @yyouretoast
+/render.yaml                @yyouretoast
+
+# Security policy, licensing, and agent instructions
+/SECURITY.md                @yyouretoast
+/SUPPORT.md                 @yyouretoast
+/LICENSE                    @yyouretoast
+/CODE_OF_CONDUCT.md         @yyouretoast
+/AGENTS.md                  @yyouretoast
+
+# Frozen contracts & core security rules
+/policies/                  @yyouretoast
+/schemas/                   @yyouretoast
+
+# Packaging & locked dependency graph
+/pyproject.toml             @yyouretoast
+/requirements.txt           @yyouretoast
+/uv.lock                    @yyouretoast

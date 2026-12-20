@@ -10,10 +10,13 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+permissions: {}
+
 jobs:
   security-and-contract-tests:
     name: OWASP Policy Invariants & Action Gate (Py ${{ matrix.python-version }})
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -90,6 +93,7 @@ jobs:
   core-wheel-packaging:
     name: Core Wheel Packaging (No LangGraph)
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: read
     steps:
@@ -127,6 +131,7 @@ jobs:
   windows-sandbox-tests:
     name: Windows Sandbox & Action Contract Tests
     runs-on: windows-latest
+    timeout-minutes: 20
     permissions:
       contents: read
     steps:
@@ -154,6 +159,8 @@ jobs:
   gate-summary:
     name: OWASP Policy Invariants & Action Gate
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
     needs: [security-and-contract-tests, core-wheel-packaging, windows-sandbox-tests]
     if: always()
     steps:
