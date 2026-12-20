@@ -13,7 +13,7 @@ def test_permission_sets_tier_and_preserves_function():
         """Trade docstring."""
         return {"symbol": symbol, "quantity": quantity}
 
-    assert getattr(execute_trade, "_secagent_permission_tier") == "pay"
+    assert execute_trade._secagent_permission_tier == "pay"
     assert execute_trade.__name__ == "execute_trade"
     assert execute_trade.__doc__ == "Trade docstring."
     assert list(inspect.signature(execute_trade).parameters) == ["symbol", "quantity"]
@@ -46,7 +46,7 @@ def test_every_tier_is_stored(tier):
     def tool() -> None:
         return None
 
-    assert getattr(tool, "_secagent_permission_tier") == tier
+    assert tool._secagent_permission_tier == tier
 
 
 def test_async_tool_stays_async():
@@ -56,7 +56,7 @@ def test_async_tool_stays_async():
         return f"restarted {server_id}"
 
     assert inspect.iscoroutinefunction(restart_server)
-    assert getattr(restart_server, "_secagent_permission_tier") == "admin"
+    assert restart_server._secagent_permission_tier == "admin"
     assert asyncio.run(restart_server("srv-1")) == "restarted srv-1"
 
 

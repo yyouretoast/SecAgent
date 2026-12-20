@@ -1,26 +1,19 @@
-"""Regression tests for Phase 4 CLI, reporting, dashboard, and demo shell hardening."""
+"""Regression tests for CLI, reporting, Action, CI, and packaging hardening."""
 
 from __future__ import annotations
 
 import json
-import subprocess
-import sys
 from pathlib import Path
 
 import pytest
 from typer.testing import CliRunner
 
-from scripts.demo_shell import validate_secagent_args
 from secagent import __version__
 from secagent.cli import _format_markdown_report, app
-from secagent.dashboard.charts import build_timeline_rows
-from secagent.dashboard.data import _raw_trace_duration_ms, _total_trace_duration_ms
-from secagent.dashboard.demo import resolve_is_hosted_demo
 from secagent.engine.evaluator import EvaluationResult, PolicyViolation
 from secagent.engine.reporter import PolicyReporter
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
-APP_PATH = ROOT_DIR / "src" / "secagent" / "app.py"
 runner = CliRunner()
 
 
@@ -168,99 +161,6 @@ def test_reporter_benign_attribution_and_sarif_fingerprints():
     assert "&l..." not in md
     assert "&g..." not in md
     assert "<script>" not in md
-
-
-def test_dashboard_core_import_isolation_and_duration_parity():
-    code = (
-        "import sys, secagent.app; "
-        "banned = [m for m in ('streamlit', 'langgraph', 'langchain_core') if m in sys.modules]; "
-        "assert not banned, f'Unexpected top-level imports: {banned}'"
-    )
-    proc = subprocess.run(
-        [sys.executable, "-c", code],
-        cwd=str(ROOT_DIR),
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert proc.returncode == 0, proc.stderr or proc.stdout
-
-    sample = json.loads(
-        (ROOT_DIR / "tests" / "fixtures" / "sample_trace.json").read_text(encoding="utf-8")
-    )
-    spans = sample["spans"]
-    assert _raw_trace_duration_ms(spans) == pytest.approx(
-        _total_trace_duration_ms(build_timeline_rows(spans, []))
-    )
-
-
-def test_hosted_demo_explicit_report_precedence(tmp_path: Path, monkeypatch):
-    streamlit = pytest.importorskip("streamlit")
-    assert streamlit is not None
-    from streamlit.testing.v1 import AppTest
-
-    assert (
-        resolve_is_hosted_demo(
-            report_explicit=True,
-            cli_url="https://secagent-cli.onrender.com",
-            preset_from_query="mcp",
-            hosted_env=True,
-            default_report_exists=False,
-        )
-        is False
-    )
-
-    sample = json.loads(
-        (ROOT_DIR / "tests" / "fixtures" / "sample_trace.json").read_text(encoding="utf-8")
-    )
-    custom_report = tmp_path / "custom_report.json"
-    custom_report.write_text(
-        json.dumps(
-            {
-                "status": "PASS",
-                "agent": "explicit.local.agent:app",
-                "scenarios_evaluated": 1,
-                "violations": [],
-                "execution_time_ms": 2.0,
-                "traces": [sample],
-            }
-        ),
-        encoding="utf-8",
-    )
-
-    monkeypatch.setenv("SECAGENT_HOSTED_DEMO", "1")
-    monkeypatch.setenv("SECAGENT_CLI_URL", "https://secagent-cli.onrender.com")
-    monkeypatch.setattr(sys, "argv", ["app.py", "--report", str(custom_report)])
-    at = AppTest.from_file(str(APP_PATH)).run(timeout=20)
-    assert not at.exception
-    assert any("explicit.local.agent:app" in item.value for item in at.success)
-
-
-def test_demo_shell_output_dir_short_flag_and_pin_dir(tmp_path: Path):
-    res_gen = validate_secagent_args(
-        ["generate", "--agent", "examples.finance_agent.agent:app", "-o", "scenarios_dir"],
-        session_dir=tmp_path,
-        repo_root=ROOT_DIR,
-    )
-    assert res_gen.ok
-
-    res_fuzz = validate_secagent_args(
-        ["fuzz", "--agent", "examples.finance_agent.agent:app", "-o", "fuzz_dir"],
-        session_dir=tmp_path,
-        repo_root=ROOT_DIR,
-    )
-    assert res_fuzz.ok
-
-    res_pin_dir = validate_secagent_args(
-        ["scan-mcp", "tests/fixtures/mcp/sample_mcp_manifest.json", "--pin-file", "."],
-        session_dir=tmp_path,
-        repo_root=ROOT_DIR,
-    )
-    assert not res_pin_dir.ok
-    assert "not a directory" in (res_pin_dir.error or "")
-
-    res_v = validate_secagent_args(["-V"], session_dir=tmp_path, repo_root=ROOT_DIR)
-    assert res_v.ok
 
 
 def test_action_ci_and_packaging_hardening_contracts():

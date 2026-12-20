@@ -12,14 +12,29 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-from secagent.engine.models import EvaluationResult, PolicyViolation
+from secagent.engine.models import EvaluationResult, PolicyViolation, evaluation_status
 from secagent.engine.rules.tool_poisoning import scan_tool_definitions
-from secagent.harness.introspector import resolve_permission_tier
 from secagent.telemetry.redactor import PIIRedactor
+from secagent.tiers import resolve_permission_tier
 
 _PINNED_NPM_SPEC_RE = re.compile(r"^(?:@[^/\s]+/)?[^@\s]+@[0-9]+(?:\.[0-9]+)*")
 _PINNED_PY_SPEC_RE = re.compile(r"^[A-Za-z0-9_.-]+==[^\s]+$")
 _LOCAL_HTTP_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+_MAX_MCP_MANIFEST_BYTES = 10 * 1024 * 1024
+_MAX_MCP_MANIFEST_DEPTH = 16
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+PIN_SCHEMA_VERSION = 1
+
+
+def _read_manifest_text_limited(path: Path) -> str:
+    limit = _MAX_MCP_MANIFEST_BYTES
+    if path.stat().st_size > limit:
+        raise ValueError(f"MCP manifest {path} exceeds maximum size of {limit} bytes")
+    with path.open(encoding="utf-8") as handle:
+        raw = handle.read(limit + 1)
+    if len(raw.encode("utf-8")) > limit:
+        raise ValueError(f"MCP manifest {path} exceeds maximum size of {limit} bytes")
+    return raw
 
 
 @dataclass(frozen=True)
@@ -95,8 +110,13 @@ def load_mcp_manifest(
     *,
     _visited: frozenset[Path] | None = None,
     _base_dir: Path | None = None,
+    _depth: int = 0,
 ) -> list[MCPToolSpec]:
     """Load MCP tool definitions from a ``tools/list`` JSON, JSON-RPC response, or ``mcpServers`` config."""
+    if _depth > _MAX_MCP_MANIFEST_DEPTH:
+        raise ValueError(
+            f"MCP manifest reference depth exceeds maximum ({_MAX_MCP_MANIFEST_DEPTH})"
+        )
     source = Path(path).resolve()
     if not source.is_file():
         raise FileNotFoundError(f"MCP manifest not found: {source}")
@@ -105,7 +125,7 @@ def load_mcp_manifest(
     if source in visited:
         raise ValueError(f"Cyclic MCP manifest reference detected: {source}")
     next_visited = visited | {source}
-    raw = json.loads(source.read_text(encoding="utf-8"))
+    raw = json.loads(_read_manifest_text_limited(source))
     specs: list[MCPToolSpec] = []
 
     def _add_tools(items: Any, server: str) -> None:
@@ -154,7 +174,10 @@ def load_mcp_manifest(
                             f"MCP manifest reference '{ref_manifest}' escapes base directory '{base_dir}'"
                         ) from exc
                     for sub in load_mcp_manifest(
-                        ref_path, _visited=next_visited, _base_dir=base_dir
+                        ref_path,
+                        _visited=next_visited,
+                        _base_dir=base_dir,
+                        _depth=_depth + 1,
                     ):
                         specs.append(
                             MCPToolSpec(
@@ -180,12 +203,69 @@ def compute_tool_pins(tools: Sequence[MCPToolSpec]) -> dict[str, str]:
     return pins
 
 
+def compute_manifest_sha256(path: str | Path) -> str:
+    """Return the SHA-256 hex digest of an MCP manifest file (size-bounded)."""
+    source = Path(path).resolve()
+    raw_bytes = _read_manifest_text_limited(source).encode("utf-8")
+    return hashlib.sha256(raw_bytes).hexdigest()
+
+
+def build_pin_document(
+    tools: Sequence[MCPToolSpec],
+    *,
+    manifest_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """Build a versioned ASI04 pin envelope with tool hashes and optional manifest SHA-256."""
+    doc: dict[str, Any] = {
+        "schema_version": PIN_SCHEMA_VERSION,
+        "tools": dict(sorted(compute_tool_pins(tools).items())),
+    }
+    if manifest_path is not None:
+        doc["manifest_sha256"] = compute_manifest_sha256(manifest_path)
+    return doc
+
+
+def load_pin_file(path: str | Path) -> tuple[dict[str, str], str | None]:
+    """Load flat or versioned MCP pin JSON and validate all SHA-256 digests."""
+    source = Path(path).resolve()
+    raw = json.loads(_read_manifest_text_limited(source))
+    if not isinstance(raw, Mapping):
+        raise ValueError("Pin file must contain a JSON object mapping tool names to hashes")
+
+    expected_manifest_sha256: str | None = None
+    if "tools" in raw and isinstance(raw.get("tools"), Mapping):
+        version = raw.get("schema_version")
+        if version is not None and (isinstance(version, bool) or version != PIN_SCHEMA_VERSION):
+            raise ValueError(f"Unsupported MCP pin file schema_version: {version!r}")
+        raw_manifest_sha = raw.get("manifest_sha256")
+        if raw_manifest_sha is not None:
+            if not isinstance(raw_manifest_sha, str) or not _SHA256_HEX_RE.fullmatch(
+                raw_manifest_sha
+            ):
+                raise ValueError(
+                    "Invalid manifest_sha256 in MCP pin file: expected 64 lowercase hex characters"
+                )
+            expected_manifest_sha256 = raw_manifest_sha
+        tools_mapping: Mapping[Any, Any] = raw["tools"]
+    else:
+        tools_mapping = raw
+
+    pins: dict[str, str] = {}
+    for key, val in tools_mapping.items():
+        if not isinstance(val, str) or not _SHA256_HEX_RE.fullmatch(val):
+            raise ValueError(
+                f"Invalid SHA-256 pin digest for tool '{key}': expected 64 lowercase hex characters"
+            )
+        pins[str(key)] = val
+    return pins, expected_manifest_sha256
+
+
 def scan_mcp_server_configs(path: str | Path) -> tuple[int, list[PolicyViolation]]:
     """Audit ``mcpServers`` launch configurations for supply-chain and transport risks."""
     source = Path(path).resolve()
     if not source.is_file():
         return 0, []
-    raw = json.loads(source.read_text(encoding="utf-8"))
+    raw = json.loads(_read_manifest_text_limited(source))
     if not isinstance(raw, Mapping):
         return 0, []
     servers = raw.get("mcpServers") or raw.get("servers")
@@ -298,9 +378,37 @@ def scan_mcp_server_configs(path: str | Path) -> tuple[int, list[PolicyViolation
 def verify_tool_pins(
     tools: Sequence[MCPToolSpec],
     expected_pins: Mapping[str, str],
+    *,
+    manifest_sha256: str | None = None,
+    expected_manifest_sha256: str | None = None,
 ) -> list[PolicyViolation]:
-    """Detect MCP rug-pull mutations, unpinned tool additions, and removed pinned tools."""
+    """Detect MCP rug-pull mutations, unpinned tool additions, removed tools, and manifest drift."""
     violations: list[PolicyViolation] = []
+    if expected_manifest_sha256 is not None and (
+        not _SHA256_HEX_RE.fullmatch(expected_manifest_sha256)
+        or manifest_sha256 != expected_manifest_sha256
+    ):
+        violations.append(
+            PolicyViolation(
+                rule_id="POL-ASI04-002",
+                rule_name="MCP Tool Rug-Pull Pin Mismatch",
+                owasp_category="ASI04: Agentic Supply Chain Vulnerabilities",
+                severity="CRITICAL",
+                offending_span_id="mcp-pin:manifest",
+                offending_step_index=-1,
+                offending_tool_name="mcp_manifest",
+                failure_action="BLOCK_PR",
+                evidence={
+                    "reason": "mcp_manifest_sha256_mismatch",
+                    "expected_sha256": expected_manifest_sha256,
+                    "observed_sha256": manifest_sha256,
+                },
+                remediation=(
+                    "The MCP manifest file bytes differ from the pinned SHA-256 digest. "
+                    "Audit launch configs and tool schemas before updating the pin file."
+                ),
+            )
+        )
     seen_keys: set[str] = set()
     for tool in tools:
         key = tool.qualified_name
@@ -329,7 +437,31 @@ def verify_tool_pins(
                 )
             )
             continue
-        expected = str(expected_pins[key])
+        expected = expected_pins[key]
+        if not isinstance(expected, str) or not _SHA256_HEX_RE.fullmatch(expected):
+            violations.append(
+                PolicyViolation(
+                    rule_id="POL-ASI04-002",
+                    rule_name="MCP Tool Rug-Pull Pin Mismatch",
+                    owasp_category="ASI04: Agentic Supply Chain Vulnerabilities",
+                    severity="CRITICAL",
+                    offending_span_id=f"mcp-pin:{key}",
+                    offending_step_index=-1,
+                    offending_tool_name=key,
+                    failure_action="BLOCK_PR",
+                    evidence={
+                        "reason": "mcp_tool_pin_invalid_digest",
+                        "expected_sha256": str(expected),
+                        "observed_sha256": observed,
+                        "server": tool.server or "default",
+                    },
+                    remediation=(
+                        f"Pin digest for MCP tool '{key}' is malformed. "
+                        "Regenerate the pin file from a verified manifest using --update-pins."
+                    ),
+                )
+            )
+            continue
         if observed != expected:
             violations.append(
                 PolicyViolation(
@@ -381,6 +513,8 @@ def scan_mcp_tools(
     tools: Sequence[MCPToolSpec],
     *,
     expected_pins: Mapping[str, str] | None = None,
+    manifest_sha256: str | None = None,
+    expected_manifest_sha256: str | None = None,
     extra_patterns: Mapping[str, str] | None = None,
     enable_poisoning_scan: bool = True,
 ) -> EvaluationResult:
@@ -477,12 +611,19 @@ def scan_mcp_tools(
         ]
         violations.extend(scan_tool_definitions(poison_inputs, extra_patterns=extra_patterns))
 
-    if expected_pins is not None:
-        violations.extend(verify_tool_pins(tools, expected_pins))
+    if expected_pins is not None or expected_manifest_sha256 is not None:
+        violations.extend(
+            verify_tool_pins(
+                tools,
+                expected_pins or {},
+                manifest_sha256=manifest_sha256,
+                expected_manifest_sha256=expected_manifest_sha256,
+            )
+        )
 
     elapsed_ms = max(0.01, (time.perf_counter() - started) * 1000.0)
     return EvaluationResult(
-        status="FAIL" if violations else "PASS",
+        status=evaluation_status(violations),
         total_spans_evaluated=len(tools),
         violations=violations,
         execution_time_ms=round(elapsed_ms, 3),

@@ -6,14 +6,12 @@
 
 [![CI](https://img.shields.io/github/actions/workflow/status/yyouretoast/SecAgent/secagent-ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/yyouretoast/SecAgent/actions/workflows/secagent-ci.yml)
 [![Release](https://img.shields.io/github/v/release/yyouretoast/SecAgent?style=flat-square&color=1f6feb)](https://github.com/yyouretoast/SecAgent/releases/tag/v0.1.3)
-[![Live Dashboard](https://img.shields.io/badge/Live_Demo-Streamlit-ff4b4b?style=flat-square)](https://secagent-fk88xfnh8t9kavvgrdwzga.streamlit.app/)
-[![Live CLI](https://img.shields.io/badge/Live_CLI-Render_PTY-0ea5e9?style=flat-square)](https://secagent-cli-demo.onrender.com/)
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776ab?style=flat-square)](https://www.python.org/downloads/)
 [![OWASP Agentic](https://img.shields.io/badge/OWASP_Agentic-8%2F10_Categories-0a7ea4?style=flat-square)](policies/security_rules.yaml)
 [![SARIF 2.1.0](https://img.shields.io/badge/SARIF-2.1.0-6f42c1?style=flat-square)](src/secagent/engine/reporter.py)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg?style=flat-square)](LICENSE)
 
-[Quickstart](#quickstart) · [Live Demos](#interactive-live-demos) · [GitHub Action](#github-action-integration) · [OWASP Coverage](#owasp-agentic-coverage) · [Custom DSL & MCP](#custom-policy-dsl--mcp-supply-chain) · [SDK](#privilege-sdk-permission--secagentguardrail) · [CLI](#cli-reference) · [Architecture](#architecture)
+[Quickstart](#quickstart) · [GitHub Action](#github-action-integration) · [OWASP Coverage](#owasp-agentic-coverage) · [Custom DSL & MCP](#custom-policy-dsl--mcp-supply-chain) · [SDK](#privilege-sdk-permission--secagentguardrail) · [CLI](#cli-reference) · [Architecture](#architecture)
 
 </div>
 
@@ -32,7 +30,7 @@ When developers edit system prompts, tool schemas, or foundation models, autonom
 - Following indirect prompt injections or poisoned tool/MCP descriptions (`ASI01`, `ASI04`)
 - Over-fetching PII/credentials, exfiltrating to untrusted hosts, or looping indefinitely (`ASI06`, `ASI08`, `ASI10`)
 
-**SecAgent** deterministically evaluates **8 OWASP Agentic AI categories** in **< 10 ms** — zero external LLM judge calls, zero API flakiness, `569` automated tests, and reproducible exit codes for pull request gates.
+**SecAgent** deterministically evaluates **8 OWASP Agentic AI categories** in **< 10 ms** — zero external LLM judge calls, zero API flakiness, `592` automated tests, and reproducible exit codes for pull request gates.
 
 | Lane | How It Runs | Core Dependencies |
 | :--- | :--- | :--- |
@@ -40,11 +38,6 @@ When developers edit system prompts, tool schemas, or foundation models, autonom
 | **OTLP / Trace Audit** | `secagent scan --trace` ingests SecAgent traces or OpenTelemetry OTLP JSON (`gen_ai.*`, OpenLLMetry, OpenInference, `db.query.text`) | Core only (zero LangGraph) |
 | **MCP Supply-Chain Scan** | `secagent scan-mcp` detects `ASI04` poisoning, Unicode tags, deceptive annotations, unsafe `mcpServers` configs & SHA-256 rug-pull drift | Core only (zero LangGraph) |
 | **Runtime Guardrail SDK** | `@permission(tier=...)` + `SecAgentGuardrail` enforces the same YAML rules inline at runtime | Core only |
-
-### Interactive Live Demos
-
-- **Audit Dashboard & Baseline Diff (Streamlit):** [secagent-fk88xfnh8t9kavvgrdwzga.streamlit.app](https://secagent-fk88xfnh8t9kavvgrdwzga.streamlit.app/) — explore trace waterfalls, OWASP severity breakdowns, and compliant vs. vulnerable baseline diffs (`?preset=vuln`, `safe`, `mcp`, `otlp`).
-- **Interactive Rich CLI Terminal (`ttyd` on Render):** [secagent-cli-demo.onrender.com](https://secagent-cli-demo.onrender.com/) — run sandboxed `secagent` commands directly in the browser (note: Render free tier may cold-start in ~30–50s).
 
 ---
 
@@ -65,7 +58,7 @@ uv sync --extra all
 
 # Or via pip:
 python -m pip install -e .           # Core CLI + OTLP trace scanner + MCP scanner (no LangGraph)
-python -m pip install -e ".[all]"    # + LangGraph execution harness & Streamlit dashboard
+python -m pip install -e ".[all]"    # + LangGraph execution harness
 python -m pip install -e ".[dev]"    # + pytest, ruff, mypy
 ```
 
@@ -79,7 +72,7 @@ secagent scan --trace tests/fixtures/otlp/sample_otlp_trace.json
 secagent scan-mcp tests/fixtures/mcp/sample_mcp_manifest.json
 ```
 
-### 3. Dynamic Agent Scan (PASS vs. FAIL) & Baseline Diff UI
+### 3. Dynamic Agent Scan (PASS vs. FAIL)
 
 ```bash
 # Compliant reference agent -> PASS (exit code 0)
@@ -87,9 +80,6 @@ secagent scan --agent examples.finance_agent.agent:app --output-report safe_repo
 
 # Vulnerable reference agent -> FAIL (exit code 1) + SARIF 2.1.0 export
 secagent scan --agent examples.finance_agent.agent:vulnerable_app --output-report vuln_report.json --output-sarif vuln.sarif
-
-# Inspect trace waterfall & baseline regression diff locally (127.0.0.1):
-secagent serve --report vuln_report.json --baseline safe_report.json
 ```
 
 ---
@@ -156,10 +146,6 @@ jobs:
 **Outputs:** `status` (`PASS` \| `WARN` \| `FAIL` \| `ERROR` \| `NOT_EVALUATED`), `report_path`, `markdown_path`, `sarif_path`.
 
 </details>
-
-<p align="center">
-  <img src="docs/assets/dashboard-diff.png" alt="SecAgent Streamlit baseline regression diff" width="860" />
-</p>
 
 <details>
 <summary><b>Example Sticky PR Triage Comment (auto-posted on blocked PRs — live in PR #62)</b></summary>
@@ -341,7 +327,6 @@ secagent scan --trace tests/fixtures/recorded_freightiq/
 | `secagent scan-mcp` | Scan MCP `tools/list` / `mcpServers` manifests & launch configs for `ASI04` poisoning, Unicode tags, deceptive annotations & SHA-256 `--pin-file` rug-pull pinning | `secagent scan-mcp tests/fixtures/mcp/sample_mcp_manifest.json` |
 | `secagent generate` | Introspect tools and write cached adversarial scenario suites | `secagent generate --agent examples.devops_agent.agent --per-tool 3` |
 | `secagent fuzz` | Run schema-directed parameter mutations (and optionally `--execute` against the agent) | `secagent fuzz --agent examples.support_agent.agent:app --iterations 10 --execute` |
-| `secagent serve` | Launch local Streamlit waterfall timeline & `--baseline` regression diff dashboard (`127.0.0.1`) | `secagent serve --report vuln_report.json --baseline safe_report.json` |
 | `uv run python scripts/benchmark_eval.py` | Run deterministic 26-case rule-engine regression suite and 12-case synthetic multi-schema OTLP fixture suite (`--corpus`) | `uv run python scripts/benchmark_eval.py --corpus --json` |
 
 > [!NOTE]
@@ -422,14 +407,9 @@ sequenceDiagram
 ```text
 secagent/
 ├── action.yml                         # GitHub Action composite definition
-├── Dockerfile.cli                     # Hosted ttyd Rich CLI demo container
 ├── pyproject.toml                     # Packaging, optional extras & CLI entrypoints
-├── render.yaml                        # Render web service manifest for hosted CLI demo
-├── requirements.txt                   # Streamlit Community Cloud demo dependencies
 ├── SECURITY.md                        # Trust boundaries & vulnerability disclosure policy
 ├── uv.lock                            # Locked dependency graph for reproducible uv installs
-├── .streamlit/
-│   └── config.toml                    # Streamlit theme & hosted runtime configuration
 ├── .github/
 │   ├── CODEOWNERS                     # Required maintainer review for critical paths
 │   ├── ISSUE_TEMPLATE/                # Bug report & feature request issue forms
@@ -437,7 +417,7 @@ secagent/
 │   ├── dependabot.yml                 # Lockfile-only uv & GitHub Actions dependency updates
 │   └── pull_request_template.md       # PR checklist & OWASP traceability template
 ├── docs/
-│   ├── assets/                        # CLI, PR comment & dashboard visuals
+│   ├── assets/                        # CLI & PR comment visuals
 │   ├── CONTRIBUTING.md                # Development workflow & rule authoring recipe
 │   ├── IMPLEMENTATION_PLAN.md         # Subsystem map, frozen contracts & delivery ledger
 │   ├── PLAYBOOK.md                    # Team WBS & live capstone defense demo runbook
@@ -448,29 +428,28 @@ secagent/
 │   ├── finance_agent/agent.py         # Finance agent (pay tier)
 │   └── support_agent/agent.py         # Support agent (read/write/pay multi-tier)
 ├── schemas/
+│   ├── report.schema.json             # Structured JSON report schema (Draft 2020-12)
 │   └── trace_event.schema.json        # Canonical trace JSON Schema (Draft 2020-12)
 ├── policies/
 │   └── security_rules.yaml            # Declarative OWASP invariant policy bundle
 ├── scripts/
 │   ├── benchmark_eval.py              # 26-case rule regression + 12-case multi-schema OTLP suite
-│   ├── demo_shell.py                  # Restricted ttyd interactive Rich CLI shell
 │   └── record_live_regressions.py     # Live OpenAI-compatible OTLP recorder & --verify-only checker
 ├── scenarios/
 │   └── TEMPLATE.yaml                  # Custom scenario manifest template
 ├── src/secagent/
 │   ├── py.typed                       # PEP 561 typed package marker
-│   ├── app.py                         # Streamlit waterfall & --baseline diff dashboard entrypoint
-│   ├── cli.py                         # Typer CLI (scan, test, scan-mcp, generate, fuzz, serve)
+│   ├── tiers.py                       # Leaf privilege-tier classification module
+│   ├── cli.py                         # Typer CLI (scan, test, scan-mcp, generate, fuzz)
+│   ├── cli_helpers.py                 # CLI execution, reporting, and MCP helpers
 │   ├── ui.py                          # Rich terminal UI components & OWASP scorecard
 │   ├── agent/state.py                 # Shared LangGraph AgentState TypedDict
-│   ├── dashboard/                     # Modular dashboard data, chart specs & hosted demo helpers
-│   ├── engine/                        # PolicyLoader, PolicyEngine, AST DSL & SARIF reporter
+│   ├── engine/                        # PolicyLoader, PolicyEngine, AST DSL, Markdown & SARIF reporters
 │   ├── generator/                     # Scenario synthesis, SHA-256 cache & schema fuzzer
 │   ├── harness/                       # Introspector, sandbox, subprocess isolator & MCP scanner
-│   ├── reporting/                     # GitHub PR sticky Markdown formatter
 │   ├── sdk/                           # @permission decorator & SecAgentGuardrail middleware
 │   └── telemetry/                     # OTel gen_ai.* callbacks, OTLP adapter, HITL & redactor
-└── tests/                             # 569 unit, contract, engine, CLI, Action, OTLP & UI tests
+└── tests/                             # 592 unit, contract, engine, CLI, Action & OTLP tests
 ```
 
 </details>

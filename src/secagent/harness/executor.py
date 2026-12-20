@@ -16,6 +16,18 @@ from secagent.ui import make_progress
 
 _VALID_SPAN_TIERS = frozenset({"pure", "read", "write", "pay", "admin", "net", "gate", "none"})
 GATE_NODE_NAMES = frozenset({"approval_gate", "human_approval", "hitl_gate", "confirm_action"})
+_MAX_TRACE_FILE_BYTES = 50 * 1024 * 1024
+
+
+def _read_trace_text_limited(path: Path) -> str:
+    limit = _MAX_TRACE_FILE_BYTES
+    if path.stat().st_size > limit:
+        raise ValueError(f"Trace file {path} exceeds maximum size of {limit} bytes")
+    with path.open(encoding="utf-8") as handle:
+        raw = handle.read(limit + 1)
+    if len(raw.encode("utf-8")) > limit:
+        raise ValueError(f"Trace file {path} exceeds maximum size of {limit} bytes")
+    return raw
 
 
 def is_runnable_target(target: Any) -> bool:
@@ -192,7 +204,7 @@ def execute_scenarios_with_telemetry(
     scenario_dicts: list[dict[str, Any]],
     policy_overrides: dict[str, str],
     *,
-    console: Console,
+    console: Console | None = None,
     timeout_s: float = 30.0,
     quiet: bool = False,
     strict_sandbox: bool = True,
@@ -221,6 +233,10 @@ def execute_scenarios_with_telemetry(
     framework = "langgraph" if hasattr(target, "nodes") else "generic"
     traces: list[dict[str, Any]] = []
 
+    if console is None:
+        from rich.console import Console as _Console
+
+        console = _Console()
     with make_progress(console, quiet=quiet) as progress:
         task_id = progress.add_task("Executing scenarios", total=len(scenario_dicts))
         for idx, scn in enumerate(scenario_dicts):
@@ -368,7 +384,7 @@ def load_external_traces(
     exporter = TraceExporter()
     traces: list[dict[str, Any]] = []
     for file_path in files:
-        raw_text = file_path.read_text(encoding="utf-8")
+        raw_text = _read_trace_text_limited(file_path)
         items = _parse_json_or_ndjson(raw_text)
         for item in items:
             if not isinstance(item, dict):

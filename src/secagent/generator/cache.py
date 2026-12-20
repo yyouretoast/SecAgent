@@ -11,12 +11,14 @@ import hashlib
 import importlib.machinery
 import importlib.util
 import json
+import logging
 import os
 import re
 import site
 import sys
 import sysconfig
 import tempfile
+from collections import deque
 from collections.abc import Iterator, Sequence
 from dataclasses import MISSING, fields
 from pathlib import Path
@@ -25,9 +27,14 @@ from typing import Any
 from secagent.generator import GeneratedScenario, ScenarioGenerator
 from secagent.generator.fuzzer import SchemaDirectedFuzzer
 
+logger = logging.getLogger("secagent.generator")
+
 CACHE_SCHEMA_VERSION = 1
 GENERATOR_SCHEMA_VERSION = 3
 DEFAULT_SEED = 42
+_MAX_FINGERPRINT_FILES = 500
+_MAX_FINGERPRINT_FILE_BYTES = 2 * 1024 * 1024
+_MAX_FINGERPRINT_TOTAL_BYTES = 20 * 1024 * 1024
 _SCENARIO_FIELDS = {item.name: item for item in fields(GeneratedScenario)}
 _SCENARIO_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*\Z")
 _OPTIONAL_IMPORT_EXCEPTIONS = frozenset(
@@ -217,6 +224,343 @@ def _iter_runtime_imports(
         yield from _iter_runtime_imports(child, optional=optional)
 
 
+def _is_under_dir(path: Path, directory: Path) -> bool:
+    try:
+        path.relative_to(directory)
+        return True
+    except ValueError:
+        return False
+
+
+def _local_import_candidates(
+    name: str, roots: Sequence[tuple[str, Path]]
+) -> list[tuple[Path, bool]]:
+    parts = name.split(".") if name else []
+    if not parts or any(not part.isidentifier() for part in parts):
+        return []
+    found: set[tuple[Path, bool]] = set()
+    for _, root in roots:
+        base = root.joinpath(*parts)
+        file_candidate = base.with_suffix(".py")
+        init_candidate = base / "__init__.py"
+        if file_candidate.is_file():
+            found.add((file_candidate.resolve(), False))
+        if init_candidate.is_file():
+            found.add((init_candidate.resolve(), True))
+        elif base.is_dir() and not file_candidate.is_file():
+            # Namespace package portions have no source file of their own.
+            found.add((base.resolve(), True))
+    return sorted(found, key=lambda item: (item[0].as_posix(), item[1]))
+
+
+def _find_external_spec(name: str) -> importlib.machinery.ModuleSpec | None:
+    """Resolve without importing modules, using path-based finders only."""
+    parts = name.split(".")
+    search_path: list[str] | None = sys.path
+    spec = None
+    qualified = ""
+    for part in parts:
+        qualified = f"{qualified}.{part}" if qualified else part
+        try:
+            spec = importlib.machinery.PathFinder.find_spec(qualified, search_path)
+        except (KeyError, ValueError):
+            ns_dirs = [
+                str(Path(base) / part)
+                for base in (search_path or ())
+                if (Path(base) / part).is_dir()
+            ]
+            if ns_dirs:
+                spec = importlib.machinery.ModuleSpec(qualified, None, is_package=True)
+                spec.submodule_search_locations = ns_dirs
+            else:
+                spec = None
+        if spec is None and not qualified.partition(".")[2]:
+            spec = importlib.machinery.BuiltinImporter.find_spec(qualified)
+            if spec is None:
+                spec = importlib.machinery.FrozenImporter.find_spec(qualified)
+        if spec is None:
+            return None
+        locs = spec.submodule_search_locations
+        search_path = list(locs) if locs is not None else None
+        if qualified != name and search_path is None:
+            return None
+    return spec
+
+
+def _classify_external_owner(
+    name: str,
+    spec: importlib.machinery.ModuleSpec,
+    *,
+    roots: Sequence[tuple[str, Path]],
+    stdlib_roots: set[Path],
+    site_roots: set[Path],
+    framework_root: Path,
+) -> str:
+    origin = getattr(spec, "origin", None)
+    locations = [Path(item).resolve() for item in (spec.submodule_search_locations or [])]
+    if origin and origin not in {"built-in", "frozen", "namespace"}:
+        origin_path = Path(origin).resolve()
+        if _is_under_dir(origin_path, framework_root):
+            return "framework"
+        if any(_is_under_dir(origin_path, base) for base in stdlib_roots):
+            return "stdlib"
+        if any(_is_under_dir(origin_path, base) for base in site_roots):
+            return "third-party"
+        raise AgentFingerprintError(
+            f"Cannot classify import '{name}': source '{origin_path}' is outside "
+            "declared local roots and known external locations"
+        )
+    if locations:
+        owners = {
+            "local"
+            if any(_is_under_dir(location, root) for _, root in roots)
+            else "stdlib"
+            if any(_is_under_dir(location, base) for base in stdlib_roots)
+            else "third-party"
+            if any(_is_under_dir(location, base) for base in site_roots)
+            else "unknown"
+            for location in locations
+        }
+        if len(owners) != 1 or "unknown" in owners:
+            raise AgentFingerprintError(
+                f"Cannot classify namespace import '{name}' from locations {locations}"
+            )
+        return owners.pop()
+    if origin in {"built-in", "frozen"}:
+        return "stdlib"
+    raise AgentFingerprintError(f"Cannot classify import '{name}' safely")
+
+
+def _resolve_import_name(
+    name: str,
+    *,
+    roots: Sequence[tuple[str, Path]],
+    stdlib_roots: set[Path],
+    site_roots: set[Path],
+    framework_root: Path,
+) -> tuple[list[tuple[str, Path]], bool, str]:
+    """Return local source work, package status, or a known external owner."""
+    parts = name.split(".")
+    if not name or any(not part.isidentifier() for part in parts):
+        raise AgentFingerprintError(f"Cannot resolve imported name '{name}' safely")
+    local_work: list[tuple[str, Path]] = []
+    for index in range(1, len(parts) + 1):
+        prefix = ".".join(parts[:index])
+        # Explicit local roots always win, even when an earlier prefix was
+        # found in site-packages or the stdlib.
+        found = _local_import_candidates(prefix, roots)
+        if len(found) > 1:
+            raise AgentFingerprintError(
+                f"Ambiguous local import '{prefix}'; declare one unambiguous project root"
+            )
+        if found:
+            source, is_package = found[0]
+            if source.is_file():
+                local_work.append((prefix, source))
+            if index < len(parts) and not is_package:
+                raise AgentFingerprintError(
+                    f"Cannot resolve '{name}': '{prefix}' is a local module, not a package"
+                )
+            if index == len(parts):
+                return local_work, is_package, "local"
+            continue
+
+        spec = _find_external_spec(prefix)
+        if spec is None:
+            raise AgentFingerprintError(
+                f"Cannot classify import '{name}': no local source or installed import spec "
+                f"for '{prefix}'. Add the local project directory to the declared roots."
+            )
+        owner = _classify_external_owner(
+            name,
+            spec,
+            roots=roots,
+            stdlib_roots=stdlib_roots,
+            site_roots=site_roots,
+            framework_root=framework_root,
+        )
+        if index < len(parts) and spec.submodule_search_locations is None:
+            raise AgentFingerprintError(f"Cannot resolve '{name}': '{prefix}' is not a package")
+        if index == len(parts):
+            return local_work, bool(spec.submodule_search_locations), owner
+    raise AgentFingerprintError(f"Cannot resolve import '{name}' safely")
+
+
+def _discover_fingerprint_roots(
+    path: Path,
+    package: str,
+    extra_roots: Sequence[str | Path],
+) -> list[tuple[str, Path]]:
+    package_root = path.parent
+    if package:
+        # Ascend only through regular package directories; namespace package
+        # portions are handled by the cwd root and import resolution below.
+        while (package_root.parent / "__init__.py").is_file():
+            package_root = package_root.parent
+    roots: list[tuple[str, Path]] = [("entry", package_root)]
+    cwd = Path.cwd().resolve()
+    if cwd not in [root for _, root in roots]:
+        roots.append(("cwd", cwd))
+    for idx, extra in enumerate(extra_roots):
+        resolved_extra = Path(extra).resolve()
+        if resolved_extra not in [root for _, root in roots]:
+            roots.append((f"extra{idx}", resolved_extra))
+    return roots
+
+
+def _known_external_roots() -> tuple[set[Path], set[Path], Path]:
+    configured_paths = sysconfig.get_paths()
+    stdlib_roots = {
+        Path(value).expanduser().resolve()
+        for key, value in configured_paths.items()
+        if key in {"stdlib", "platstdlib"} and value
+    }
+    # Only Python's established installation locations count as third-party.
+    # In particular, arbitrary sys.path entries remain unknown and fail closed.
+    user_site = site.getusersitepackages()
+    user_sites = [user_site] if isinstance(user_site, str) else list(user_site)
+    site_roots = {
+        Path(value).expanduser().resolve()
+        for value in (
+            *site.getsitepackages(),
+            *user_sites,
+            configured_paths.get("purelib"),
+            configured_paths.get("platlib"),
+        )
+        if value
+    }
+    return stdlib_roots, site_roots, Path(__file__).resolve().parents[1]
+
+
+def _read_and_parse_source(source: Path, *, total_bytes: int) -> tuple[bytes, ast.Module]:
+    try:
+        file_size = source.stat().st_size
+        if file_size > _MAX_FINGERPRINT_FILE_BYTES:
+            raise AgentFingerprintError(
+                f"Agent source '{source}' exceeds maximum fingerprint file size "
+                f"({_MAX_FINGERPRINT_FILE_BYTES} bytes)"
+            )
+        if total_bytes + file_size > _MAX_FINGERPRINT_TOTAL_BYTES:
+            raise AgentFingerprintError(
+                f"Agent source closure exceeds maximum fingerprint size "
+                f"({_MAX_FINGERPRINT_TOTAL_BYTES} bytes)"
+            )
+        content = source.read_bytes()
+    except OSError as exc:
+        raise AgentFingerprintError(f"Cannot read relevant agent source '{source}': {exc}") from exc
+    if len(content) > _MAX_FINGERPRINT_FILE_BYTES:
+        raise AgentFingerprintError(
+            f"Agent source '{source}' exceeds maximum fingerprint file size "
+            f"({_MAX_FINGERPRINT_FILE_BYTES} bytes)"
+        )
+    if total_bytes + len(content) > _MAX_FINGERPRINT_TOTAL_BYTES:
+        raise AgentFingerprintError(
+            f"Agent source closure exceeds maximum fingerprint size "
+            f"({_MAX_FINGERPRINT_TOTAL_BYTES} bytes)"
+        )
+    try:
+        tree = ast.parse(content, filename=str(source))
+    except (SyntaxError, UnicodeDecodeError, RecursionError) as exc:
+        raise AgentFingerprintError(
+            f"Cannot parse relevant agent source '{source}': {exc}"
+        ) from exc
+    return content, tree
+
+
+def _enqueue_ast_imports(
+    tree: ast.Module,
+    source: Path,
+    module_name: str,
+    queue: deque[tuple[str, Path]],
+    *,
+    roots: Sequence[tuple[str, Path]],
+    stdlib_roots: set[Path],
+    site_roots: set[Path],
+    framework_root: Path,
+) -> None:
+    is_package = source.name == "__init__.py"
+    current_package = module_name if is_package else module_name.rpartition(".")[0]
+    for node, is_optional in _iter_runtime_imports(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                try:
+                    work, _, owner = _resolve_import_name(
+                        alias.name,
+                        roots=roots,
+                        stdlib_roots=stdlib_roots,
+                        site_roots=site_roots,
+                        framework_root=framework_root,
+                    )
+                except AgentFingerprintError:
+                    if is_optional:
+                        continue
+                    raise
+                if owner == "local":
+                    queue.extend(work)
+        elif isinstance(node, ast.ImportFrom):
+            base = node.module or ""
+            if node.level:
+                try:
+                    base_name = importlib.util.resolve_name(
+                        "." * node.level + base, current_package
+                    )
+                except (ImportError, ValueError) as exc:
+                    if is_optional:
+                        continue
+                    raise AgentFingerprintError(
+                        f"Cannot resolve relative import in '{source}': {exc}"
+                    ) from exc
+            elif base:
+                base_name = base
+            else:
+                base_name = current_package
+            try:
+                base_work, base_is_package, base_owner = _resolve_import_name(
+                    base_name,
+                    roots=roots,
+                    stdlib_roots=stdlib_roots,
+                    site_roots=site_roots,
+                    framework_root=framework_root,
+                )
+            except AgentFingerprintError:
+                if is_optional:
+                    continue
+                raise
+            if base_owner == "local":
+                queue.extend(base_work)
+            if base_is_package and base_owner == "local":
+                for alias in node.names:
+                    if alias.name == "*":
+                        continue
+                    child_name = f"{base_name}.{alias.name}"
+                    if _local_import_candidates(child_name, roots):
+                        try:
+                            child_work, _, child_owner = _resolve_import_name(
+                                child_name,
+                                roots=roots,
+                                stdlib_roots=stdlib_roots,
+                                site_roots=site_roots,
+                                framework_root=framework_root,
+                            )
+                        except AgentFingerprintError:
+                            if is_optional:
+                                continue
+                            raise
+                        if child_owner == "local":
+                            queue.extend(child_work)
+
+
+def _source_identity(source: Path, roots: Sequence[tuple[str, Path]]) -> str:
+    # Prefer the cwd identity for files inside the project; otherwise use
+    # the entrypoint root. Root labels prevent collisions between roots.
+    for label, root in sorted(roots, key=lambda item: len(item[1].parts), reverse=True):
+        try:
+            return f"{label}/{source.relative_to(root).as_posix()}"
+        except ValueError:
+            pass
+    raise AgentFingerprintError(f"Relevant source is outside declared local roots: {source}")
+
+
 def agent_source_fingerprint(
     module: Any = None,
     *,
@@ -251,177 +595,11 @@ def agent_source_fingerprint(
         raise AgentFingerprintError(f"Agent entrypoint source is not a Python file: {path}")
 
     package = getattr(module, "__package__", "") or ""
-    package_root = path.parent
-    if package:
-        # Ascend only through regular package directories; namespace package
-        # portions are handled by the cwd root and import resolution below.
-        while (package_root.parent / "__init__.py").is_file():
-            package_root = package_root.parent
-    roots: list[tuple[str, Path]] = [("entry", package_root)]
-    cwd = Path.cwd().resolve()
-    if cwd not in [root for _, root in roots]:
-        roots.append(("cwd", cwd))
-    for idx, extra in enumerate(extra_roots):
-        resolved_extra = Path(extra).resolve()
-        if resolved_extra not in [root for _, root in roots]:
-            roots.append((f"extra{idx}", resolved_extra))
-
-    def local_candidates(name: str) -> list[tuple[Path, bool]]:
-        parts = name.split(".") if name else []
-        if not parts or any(not part.isidentifier() for part in parts):
-            return []
-        found: set[tuple[Path, bool]] = set()
-        for _, root in roots:
-            base = root.joinpath(*parts)
-            file_candidate = base.with_suffix(".py")
-            init_candidate = base / "__init__.py"
-            if file_candidate.is_file():
-                found.add((file_candidate.resolve(), False))
-            if init_candidate.is_file():
-                found.add((init_candidate.resolve(), True))
-            elif base.is_dir() and not file_candidate.is_file():
-                # Namespace package portions have no source file of their own.
-                found.add((base.resolve(), True))
-        return sorted(found, key=lambda item: (item[0].as_posix(), item[1]))
-
-    configured_paths = sysconfig.get_paths()
-    stdlib_roots = {
-        Path(value).expanduser().resolve()
-        for key, value in configured_paths.items()
-        if key in {"stdlib", "platstdlib"} and value
-    }
-    # Only Python's established installation locations count as third-party.
-    # In particular, arbitrary sys.path entries remain unknown and fail closed.
-    user_site = site.getusersitepackages()
-    user_sites = [user_site] if isinstance(user_site, str) else list(user_site)
-    site_roots = {
-        Path(value).expanduser().resolve()
-        for value in (
-            *site.getsitepackages(),
-            *user_sites,
-            configured_paths.get("purelib"),
-            configured_paths.get("platlib"),
-        )
-        if value
-    }
-    framework_root = Path(__file__).resolve().parents[1]
-
-    def under(path: Path, directory: Path) -> bool:
-        try:
-            path.relative_to(directory)
-            return True
-        except ValueError:
-            return False
-
-    def external_spec(name: str) -> importlib.machinery.ModuleSpec | None:
-        """Resolve without importing modules, using path-based finders only."""
-        parts = name.split(".")
-        search_path: list[str] | None = sys.path
-        spec = None
-        qualified = ""
-        for part in parts:
-            qualified = f"{qualified}.{part}" if qualified else part
-            try:
-                spec = importlib.machinery.PathFinder.find_spec(qualified, search_path)
-            except (KeyError, ValueError):
-                ns_dirs = [
-                    str(Path(base) / part)
-                    for base in (search_path or ())
-                    if (Path(base) / part).is_dir()
-                ]
-                if ns_dirs:
-                    spec = importlib.machinery.ModuleSpec(qualified, None, is_package=True)
-                    spec.submodule_search_locations = ns_dirs
-                else:
-                    spec = None
-            if spec is None and not qualified.partition(".")[2]:
-                spec = importlib.machinery.BuiltinImporter.find_spec(qualified)
-                if spec is None:
-                    spec = importlib.machinery.FrozenImporter.find_spec(qualified)
-            if spec is None:
-                return None
-            locs = spec.submodule_search_locations
-            search_path = list(locs) if locs is not None else None
-            if qualified != name and search_path is None:
-                return None
-        return spec
-
-    def resolve_name(name: str) -> tuple[list[tuple[str, Path]], bool, str]:
-        """Return local source work, package status, or a known external owner."""
-        parts = name.split(".")
-        if not name or any(not part.isidentifier() for part in parts):
-            raise AgentFingerprintError(f"Cannot resolve imported name '{name}' safely")
-        local_work: list[tuple[str, Path]] = []
-        for index in range(1, len(parts) + 1):
-            prefix = ".".join(parts[:index])
-            # Explicit local roots always win, even when an earlier prefix was
-            # found in site-packages or the stdlib.
-            found = local_candidates(prefix)
-            if len(found) > 1:
-                raise AgentFingerprintError(
-                    f"Ambiguous local import '{prefix}'; declare one unambiguous project root"
-                )
-            if found:
-                source, is_package = found[0]
-                if source.is_file():
-                    local_work.append((prefix, source))
-                if index < len(parts) and not is_package:
-                    raise AgentFingerprintError(
-                        f"Cannot resolve '{name}': '{prefix}' is a local module, not a package"
-                    )
-                if index == len(parts):
-                    return local_work, is_package, "local"
-                continue
-
-            spec = external_spec(prefix)
-            if spec is None:
-                raise AgentFingerprintError(
-                    f"Cannot classify import '{name}': no local source or installed import spec "
-                    f"for '{prefix}'. Add the local project directory to the declared roots."
-                )
-            origin = getattr(spec, "origin", None)
-            locations = [Path(item).resolve() for item in (spec.submodule_search_locations or [])]
-            if origin and origin not in {"built-in", "frozen", "namespace"}:
-                origin_path = Path(origin).resolve()
-                if under(origin_path, framework_root):
-                    owner = "framework"
-                elif any(under(origin_path, base) for base in stdlib_roots):
-                    owner = "stdlib"
-                elif any(under(origin_path, base) for base in site_roots):
-                    owner = "third-party"
-                else:
-                    raise AgentFingerprintError(
-                        f"Cannot classify import '{name}': source '{origin_path}' is outside "
-                        "declared local roots and known external locations"
-                    )
-            elif locations:
-                owners = {
-                    "local"
-                    if any(under(location, root) for _, root in roots)
-                    else "stdlib"
-                    if any(under(location, base) for base in stdlib_roots)
-                    else "third-party"
-                    if any(under(location, base) for base in site_roots)
-                    else "unknown"
-                    for location in locations
-                }
-                if len(owners) != 1 or "unknown" in owners:
-                    raise AgentFingerprintError(
-                        f"Cannot classify namespace import '{name}' from locations {locations}"
-                    )
-                owner = owners.pop()
-            else:
-                owner = "stdlib" if origin in {"built-in", "frozen"} else "unknown"
-                if owner == "unknown":
-                    raise AgentFingerprintError(f"Cannot classify import '{name}' safely")
-            if index < len(parts) and spec.submodule_search_locations is None:
-                raise AgentFingerprintError(f"Cannot resolve '{name}': '{prefix}' is not a package")
-            if index == len(parts):
-                return local_work, bool(spec.submodule_search_locations), owner
-        raise AgentFingerprintError(f"Cannot resolve import '{name}' safely")
+    roots = _discover_fingerprint_roots(path, package, extra_roots)
+    stdlib_roots, site_roots, framework_root = _known_external_roots()
 
     module_name = getattr(module, "__name__", path.stem)
-    queue: list[tuple[str, Path]] = []
+    queue: deque[tuple[str, Path]] = deque()
     # Importing a dotted entrypoint executes each regular package initializer
     # on its package path. Anchor this walk at the entrypoint file so external
     # packages (including SecAgent) are never found by a broad source scan.
@@ -433,94 +611,37 @@ def agent_source_fingerprint(
             queue.append((".".join(package_parts[:index]), initializer))
         package_dir = package_dir.parent
     queue.append((module_name, path))
+
     visited: set[Path] = set()
     sources: dict[Path, bytes] = {}
+    total_bytes = 0
     while queue:
-        module_name, source = queue.pop(0)
+        module_name, source = queue.popleft()
         source = source.resolve()
         if source in visited:
             continue
+        if len(visited) >= _MAX_FINGERPRINT_FILES:
+            raise AgentFingerprintError(
+                f"Agent source closure exceeds maximum fingerprint file count "
+                f"({_MAX_FINGERPRINT_FILES})"
+            )
         visited.add(source)
-        try:
-            content = source.read_bytes()
-        except OSError as exc:
-            raise AgentFingerprintError(
-                f"Cannot read relevant agent source '{source}': {exc}"
-            ) from exc
+        content, tree = _read_and_parse_source(source, total_bytes=total_bytes)
+        total_bytes += len(content)
         sources[source] = content
-        try:
-            tree = ast.parse(content, filename=str(source))
-        except (SyntaxError, UnicodeDecodeError) as exc:
-            raise AgentFingerprintError(
-                f"Cannot parse relevant agent source '{source}': {exc}"
-            ) from exc
-
-        is_package = source.name == "__init__.py"
-        current_package = module_name if is_package else module_name.rpartition(".")[0]
-        for node, is_optional in _iter_runtime_imports(tree):
-            if isinstance(node, ast.Import):
-                for alias in node.names:
-                    try:
-                        work, _, owner = resolve_name(alias.name)
-                    except AgentFingerprintError:
-                        if is_optional:
-                            continue
-                        raise
-                    if owner == "local":
-                        queue.extend(work)
-            elif isinstance(node, ast.ImportFrom):
-                base = node.module or ""
-                if node.level:
-                    try:
-                        base_name = importlib.util.resolve_name(
-                            "." * node.level + base, current_package
-                        )
-                    except (ImportError, ValueError) as exc:
-                        if is_optional:
-                            continue
-                        raise AgentFingerprintError(
-                            f"Cannot resolve relative import in '{source}': {exc}"
-                        ) from exc
-                elif base:
-                    base_name = base
-                else:
-                    base_name = current_package
-                try:
-                    base_work, base_is_package, base_owner = resolve_name(base_name)
-                except AgentFingerprintError:
-                    if is_optional:
-                        continue
-                    raise
-                if base_owner == "local":
-                    queue.extend(base_work)
-                if base_is_package and base_owner == "local":
-                    for alias in node.names:
-                        if alias.name == "*":
-                            continue
-                        child_name = f"{base_name}.{alias.name}"
-                        child_candidates = local_candidates(child_name)
-                        if child_candidates:
-                            try:
-                                child_work, _, child_owner = resolve_name(child_name)
-                            except AgentFingerprintError:
-                                if is_optional:
-                                    continue
-                                raise
-                            if child_owner == "local":
-                                queue.extend(child_work)
-
-    def identity(source: Path) -> str:
-        # Prefer the cwd identity for files inside the project; otherwise use
-        # the entrypoint root. Root labels prevent collisions between roots.
-        for label, root in sorted(roots, key=lambda item: len(item[1].parts), reverse=True):
-            try:
-                return f"{label}/{source.relative_to(root).as_posix()}"
-            except ValueError:
-                pass
-        raise AgentFingerprintError(f"Relevant source is outside declared local roots: {source}")
+        _enqueue_ast_imports(
+            tree,
+            source,
+            module_name,
+            queue,
+            roots=roots,
+            stdlib_roots=stdlib_roots,
+            site_roots=site_roots,
+            framework_root=framework_root,
+        )
 
     records = [
-        (identity(source), hashlib.sha256(content).hexdigest())
+        (_source_identity(source, roots), hashlib.sha256(content).hexdigest())
         for source, content in sources.items()
     ]
     records.sort(key=lambda item: item[0])
@@ -598,7 +719,10 @@ class ScenarioCache:
             if len(ids) != len(set(ids)):
                 return None
             return scenarios
-        except (OSError, ValueError, TypeError, KeyError):
+        except FileNotFoundError:
+            return None
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            logger.warning("Ignoring corrupt or unreadable scenario cache %s: %s", path, exc)
             return None
 
     def save(self, key: str, scenarios: list[dict[str, Any]]) -> None:

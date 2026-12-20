@@ -92,7 +92,9 @@ def _arguments_match(
     if not isinstance(target_params, Mapping):
         target_params = {}
     approved_args = _approved_arguments(candidate, target_params)
-    if not approved_args and not bound_arguments:
+    if not approved_args:
+        if bound_arguments:
+            return False, {"arguments": {"approved": None, "actual": dict(target_params)}}
         return True, {}
     if bound_arguments:
         keys_to_check = tuple(

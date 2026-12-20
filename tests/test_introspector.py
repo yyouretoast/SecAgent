@@ -76,7 +76,8 @@ def test_policy_overrides_load_from_yaml():
     overrides = load_policy_overrides(POLICY_PATH)
     assert overrides["drop_database"] == "admin"
     assert overrides["execute_trade"] == "pay"
-    assert load_policy_overrides(ROOT / "does_not_exist.yaml") == {}
+    with pytest.raises(FileNotFoundError):
+        load_policy_overrides(ROOT / "does_not_exist.yaml")
 
 
 def _graph_with_tools(tools):

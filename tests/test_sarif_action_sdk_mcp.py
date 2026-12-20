@@ -1,4 +1,4 @@
-"""Phase 5 Batch 2 regression tests: SARIF, Action, Guardrail SDK, Sandbox, MCP, and Render demo."""
+"""Regression tests for SARIF, Action, Guardrail SDK, Sandbox, MCP, and OTLP."""
 
 from __future__ import annotations
 
@@ -210,19 +210,6 @@ def test_mcp_scanner_catches_unprefixed_shadowing_deceptive_annotations_and_serv
     assert "mcp_unpinned_package_runner" in cfg_reasons
     assert "mcp_insecure_http_transport" in cfg_reasons
     assert "mcp_plaintext_env_secret" in cfg_reasons
-
-
-def test_demo_shell_allows_serve_short_port_flag(tmp_path: Path):
-    from scripts.demo_shell import validate_secagent_args
-
-    res = validate_secagent_args(
-        ["serve", "-p", "8502"],
-        session_dir=tmp_path,
-        repo_root=ROOT_DIR,
-    )
-    assert res.ok, res.error
-    assert res.subcommand == "serve"
-    assert res.args == ("serve", "-p", "8502")
 
 
 def test_template_yaml_uses_real_schema_fields_and_test_alias_exposes_allow_host(tmp_path: Path):

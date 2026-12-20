@@ -113,13 +113,33 @@ runs:
       run: |
         INPUT_AGENT_ENTRYPOINT="${INPUT_AGENT_ENTRYPOINT#"${INPUT_AGENT_ENTRYPOINT%%[![:space:]]*}"}"
         INPUT_AGENT_ENTRYPOINT="${INPUT_AGENT_ENTRYPOINT%"${INPUT_AGENT_ENTRYPOINT##*[![:space:]]}"}"
-        VENV_DIR="${RUNNER_TEMP:-/tmp}/secagent-action-venv"
+        VENV_KEY="$(ACTION_PATH="$ACTION_PATH" python -c 'import hashlib, os, pathlib, sys; p = pathlib.Path(os.environ["ACTION_PATH"]); h = hashlib.sha256(); h.update(f"{sys.version_info.major}.{sys.version_info.minor}:{p}".encode("utf-8")); [h.update(f.read_bytes()) for f in (p / "pyproject.toml", p / "uv.lock") if f.is_file()]; print(h.hexdigest()[:16])')"
+        VENV_DIR="${RUNNER_TEMP:-/tmp}/secagent-action-venv-${VENV_KEY}"
+        LOCK_DIR="${VENV_DIR}.lock"
+        LOCK_ACQUIRED=0
+        cleanup_lock() {
+          if [ "$LOCK_ACQUIRED" -eq 1 ]; then
+            rmdir "$LOCK_DIR" 2>/dev/null || true
+          fi
+        }
+        trap cleanup_lock EXIT
+        WAIT_SECS=0
+        while ! mkdir "$LOCK_DIR" 2>/dev/null; do
+          if [ "$WAIT_SECS" -ge 120 ]; then
+            echo "::error::Timed out waiting for SecAgent venv lock at ${LOCK_DIR}." >&2
+            exit 1
+          fi
+          sleep 1
+          WAIT_SECS=$((WAIT_SECS + 1))
+        done
+        LOCK_ACQUIRED=1
         if [ -d "${VENV_DIR}/bin" ]; then
           VENV_BIN="${VENV_DIR}/bin"
         else
           VENV_BIN="${VENV_DIR}/Scripts"
         fi
-        if [ ! -x "${VENV_BIN}/secagent" ] && [ ! -x "${VENV_BIN}/secagent.exe" ]; then
+        if [ ! -f "${VENV_DIR}/.secagent-ready" ] || { [ ! -x "${VENV_BIN}/secagent" ] && [ ! -x "${VENV_BIN}/secagent.exe" ]; }; then
+          rm -rf "$VENV_DIR"
           python -m venv "$VENV_DIR"
           if [ -d "${VENV_DIR}/bin" ]; then
             VENV_BIN="${VENV_DIR}/bin"
@@ -128,12 +148,12 @@ runs:
             VENV_BIN="${VENV_DIR}/Scripts"
             VENV_PY="${VENV_BIN}/python.exe"
           fi
-          "$VENV_PY" -m pip install --upgrade pip
           if [ -n "$INPUT_AGENT_ENTRYPOINT" ]; then
             "$VENV_PY" -m pip install "${ACTION_PATH}[langgraph]"
           else
             "$VENV_PY" -m pip install "$ACTION_PATH"
           fi
+          touch "${VENV_DIR}/.secagent-ready"
         elif [ -n "$INPUT_AGENT_ENTRYPOINT" ]; then
           VENV_PY="${VENV_BIN}/python"
           [ -x "${VENV_BIN}/python.exe" ] && VENV_PY="${VENV_BIN}/python.exe"
@@ -266,12 +286,44 @@ runs:
         fi
         set -e
         REPORT_STATUS="FAIL"
+        BLOCKING_VIOLATIONS="1"
         if [ -f "$INPUT_OUTPUT_REPORT" ]; then
-          REPORT_STATUS=$(python -c 'import json, pathlib, sys; print(json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")).get("status") or "FAIL")' "$INPUT_OUTPUT_REPORT" 2>/dev/null || echo "FAIL")
+          REPORT_META="$(python -c '
+        import json, pathlib, sys
+        allowed = {"PASS", "WARN", "FAIL", "ERROR", "NOT_EVALUATED"}
+        try:
+            data = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                raise ValueError("report must be a JSON object")
+            raw_status = str(data.get("status") or "FAIL").strip().upper()
+            if raw_status in allowed:
+                status = raw_status
+                raw_blocking = data.get("blocking_violations", 1)
+                if isinstance(raw_blocking, bool) or not isinstance(raw_blocking, int) or raw_blocking < 0:
+                    blocking = 1
+                else:
+                    blocking = raw_blocking
+            else:
+                status, blocking = "FAIL", 1
+        except Exception:
+            status, blocking = "FAIL", 1
+        print(f"{status} {blocking}")
+        ' "$INPUT_OUTPUT_REPORT" 2>/dev/null || echo "FAIL 1")"
+          REPORT_STATUS="${REPORT_META%% *}"
+          BLOCKING_VIOLATIONS="${REPORT_META#* }"
         fi
-        if [ "$SCAN_EXIT_CODE" -ne 0 ] && [ "$REPORT_STATUS" = "PASS" ]; then
+        case "$REPORT_STATUS" in
+          PASS|WARN|FAIL|ERROR|NOT_EVALUATED) ;;
+          *) REPORT_STATUS="FAIL" ;;
+        esac
+        case "$BLOCKING_VIOLATIONS" in
+          ''|*[!0-9]*) BLOCKING_VIOLATIONS="1" ;;
+        esac
+        if [ "$SCAN_EXIT_CODE" -ne 0 ] && { [ "$REPORT_STATUS" = "PASS" ] || [ "$REPORT_STATUS" = "WARN" ]; }; then
           REPORT_STATUS="FAIL"
-        elif [ "$SCAN_EXIT_CODE" -eq 0 ] && [ "$REPORT_STATUS" = "FAIL" ]; then
+        elif [ "$REPORT_STATUS" = "WARN" ] && [ "$BLOCKING_VIOLATIONS" -ne 0 ]; then
+          REPORT_STATUS="FAIL"
+        elif [ "$SCAN_EXIT_CODE" -eq 0 ] && [ "$REPORT_STATUS" = "FAIL" ] && [ "$BLOCKING_VIOLATIONS" -eq 0 ]; then
           REPORT_STATUS="WARN"
         fi
         if [ -n "${GITHUB_STEP_SUMMARY:-}" ] && [ -f "$INPUT_OUTPUT_MARKDOWN" ]; then
@@ -289,10 +341,11 @@ runs:
         if [ -n "$INPUT_OUTPUT_SARIF" ] && [ -f "$INPUT_OUTPUT_SARIF" ]; then
           SARIF_OUT="$INPUT_OUTPUT_SARIF"
         fi
+        EOF_DELIM="SECAGENT_EOF_$(python -c 'import secrets; print(secrets.token_hex(16))')"
         {
-          printf 'report_path<<SECAGENT_EOF\n%s\nSECAGENT_EOF\n' "$REPORT_OUT"
-          printf 'markdown_path<<SECAGENT_EOF\n%s\nSECAGENT_EOF\n' "$MARKDOWN_OUT"
-          printf 'sarif_path<<SECAGENT_EOF\n%s\nSECAGENT_EOF\n' "$SARIF_OUT"
+          printf 'report_path<<%s\n%s\n%s\n' "$EOF_DELIM" "$REPORT_OUT" "$EOF_DELIM"
+          printf 'markdown_path<<%s\n%s\n%s\n' "$EOF_DELIM" "$MARKDOWN_OUT" "$EOF_DELIM"
+          printf 'sarif_path<<%s\n%s\n%s\n' "$EOF_DELIM" "$SARIF_OUT" "$EOF_DELIM"
           echo "status=$REPORT_STATUS"
         } >> "$GITHUB_OUTPUT"
 
@@ -309,6 +362,7 @@ runs:
           const commentId = (process.env.COMMENT_ID || '').trim();
           if (fs.existsSync(commentPath)) {
             let body = fs.readFileSync(commentPath, 'utf8');
+            const MAX_COMMENT_LENGTH = 65536;
             const defaultMarker = '<!-- secagent-security-gate -->';
             const marker = commentId
               ? `<!-- secagent-security-gate:${commentId} -->`
@@ -317,6 +371,10 @@ runs:
               body = body.includes(defaultMarker)
                 ? body.replace(defaultMarker, marker)
                 : `${marker}\n${body}`;
+            }
+            if (body.length > MAX_COMMENT_LENGTH) {
+              const suffix = '\n\n*Comment truncated to fit GitHub 65,536-character limit.*\n';
+              body = body.slice(0, MAX_COMMENT_LENGTH - suffix.length) + suffix;
             }
             try {
               const comments = await github.paginate(github.rest.issues.listComments, {
@@ -342,7 +400,13 @@ runs:
                 });
               }
             } catch (err) {
-              core.warning(`Could not post PR triage comment (e.g., fork PR read-only token): ${err.message}`);
+              const status = err && typeof err === 'object' ? err.status : undefined;
+              const message = err && err.message ? err.message : String(err);
+              if (status === 403) {
+                core.warning(`Could not post PR triage comment (HTTP 403, e.g., fork PR read-only token): ${message}`);
+              } else {
+                core.setFailed(`Failed to post PR triage comment (status: ${status ?? 'unknown'}): ${message}`);
+              }
             }
           }
 

@@ -1,6 +1,0 @@
-[client]
-toolbarMode = "minimal"
-
-[theme]
-primaryColor = "#2563eb"
-baseRadius = "medium"

@@ -5,10 +5,10 @@ from __future__ import annotations
 import time
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any
 
 from secagent.engine.loader import PolicyLoader, PolicyRuleset
-from secagent.engine.models import EvaluationResult, PolicyViolation
+from secagent.engine.models import EvaluationResult, PolicyViolation, evaluation_status
 from secagent.engine.rules import (
     BaseRule,
     CircuitBreakerRule,
@@ -121,7 +121,7 @@ class PolicyEngine:
                 scenario_ids.extend(scenario_id for _ in found)
 
         elapsed_ms = (time.perf_counter() - started) * 1000.0
-        status: Literal["PASS", "FAIL"] = "FAIL" if violations else "PASS"
+        status = evaluation_status(violations)
         return EvaluationResult(
             status=status,
             total_spans_evaluated=total_spans,

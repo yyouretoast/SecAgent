@@ -1,30 +1,31 @@
 import functools
 import inspect
+import logging
 from collections.abc import Callable
-from typing import Any, Literal, ParamSpec, TypeVar, get_args, overload
+from typing import Any, ParamSpec, TypeVar, overload
 
-PermissionTier = Literal["pure", "read", "write", "pay", "admin", "net"]
-VALID_TIERS: tuple[str, ...] = get_args(PermissionTier)
+from secagent.tiers import VALID_TIERS, PermissionTier, _is_async_callable
+
+logger = logging.getLogger(__name__)
 
 _P = ParamSpec("_P")
 _R = TypeVar("_R")
+_is_async_target = _is_async_callable
 
 
 def _set_tier_attr(obj: Any, tier: str) -> None:
     try:
-        setattr(obj, "_secagent_permission_tier", tier)
-    except Exception:
+        obj._secagent_permission_tier = tier
+    except (AttributeError, TypeError, ValueError):
         try:
             object.__setattr__(obj, "_secagent_permission_tier", tier)
-        except Exception:
-            pass
-
-
-def _is_async_target(func: Any) -> bool:
-    if inspect.iscoroutinefunction(func):
-        return True
-    call_attr = getattr(func, "__call__", None)
-    return bool(callable(call_attr) and inspect.iscoroutinefunction(call_attr))
+        except (AttributeError, TypeError) as exc:
+            logger.warning(
+                "Could not attach _secagent_permission_tier=%r to %r: %s",
+                tier,
+                obj,
+                exc,
+            )
 
 
 def permission(tier: PermissionTier) -> Callable[[Callable[_P, _R]], Callable[_P, _R]]:

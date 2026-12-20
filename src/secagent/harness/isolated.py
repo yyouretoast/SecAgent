@@ -76,14 +76,65 @@ def _raise_worker_error(payload: dict[str, Any], stderr: str) -> None:
     raise RuntimeError(err)
 
 
+_COMMUNICATE_CLEANUP_TIMEOUT_S = 5.0
+_MAX_WORKER_RESPONSE_BYTES = 50 * 1024 * 1024
+
+
+def _read_text_limited(path: Path, max_bytes: int | None = None) -> str:
+    limit = _MAX_WORKER_RESPONSE_BYTES if max_bytes is None else max_bytes
+    if path.stat().st_size > limit:
+        raise RuntimeError(f"Isolated worker response {path} exceeds maximum size of {limit} bytes")
+    with path.open(encoding="utf-8") as handle:
+        raw = handle.read(limit + 1)
+    if len(raw.encode("utf-8")) > limit:
+        raise RuntimeError(f"Isolated worker response {path} exceeds maximum size of {limit} bytes")
+    return raw
+
+
 def _kill_process_tree(proc: subprocess.Popen[str]) -> None:
-    if sys.platform != "win32" and hasattr(os, "killpg"):
+    if sys.platform == "win32":
+        try:
+            subprocess.run(
+                ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=_COMMUNICATE_CLEANUP_TIMEOUT_S,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            pass
+        if proc.poll() is None:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        return
+    if hasattr(os, "killpg"):
         try:
             os.killpg(proc.pid, signal.SIGKILL)
             return
         except OSError:
             pass
-    proc.kill()
+    try:
+        proc.kill()
+    except OSError:
+        pass
+
+
+def _drain_after_kill(
+    proc: subprocess.Popen[str],
+    timeout_s: float = _COMMUNICATE_CLEANUP_TIMEOUT_S,
+) -> None:
+    try:
+        proc.communicate(timeout=timeout_s)
+    except subprocess.TimeoutExpired:
+        for stream in (proc.stdout, proc.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
 
 
 def _popen_kwargs() -> dict[str, Any]:
@@ -108,7 +159,7 @@ def introspect_isolated(
     work_dir = str(Path(cwd).resolve()) if cwd is not None else str(Path.cwd())
     env = build_sanitized_env(pass_env, cwd=work_dir)
     python_paths = _worker_python_paths(env, work_dir)
-    with tempfile.TemporaryDirectory(prefix="secagent-iso-") as tmp_dir:
+    with tempfile.TemporaryDirectory(prefix="secagent-iso-", ignore_cleanup_errors=True) as tmp_dir:
         tmp_path = Path(tmp_dir)
         req_file = tmp_path / "introspect_req.json"
         resp_file = tmp_path / "introspect_resp.json"
@@ -138,13 +189,13 @@ def introspect_isolated(
             _, stderr = proc.communicate(timeout=timeout_s + 5.0)
         except subprocess.TimeoutExpired as exc:
             _kill_process_tree(proc)
-            proc.communicate()
+            _drain_after_kill(proc)
             raise RuntimeError(
                 f"Isolated introspection timed out for '{agent_entrypoint}'"
             ) from exc
 
         if resp_file.is_file():
-            raw_resp = resp_file.read_text(encoding="utf-8").strip()
+            raw_resp = _read_text_limited(resp_file).strip()
             if raw_resp:
                 payload = json.loads(raw_resp)
                 if payload.get("status") == "ok":
@@ -232,7 +283,7 @@ def run_isolated_scenarios(
             _, stderr = proc.communicate(timeout=parent_timeout)
         except subprocess.TimeoutExpired:
             _kill_process_tree(proc)
-            proc.communicate()
+            _drain_after_kill(proc)
             end_ns = time.time_ns()
             return [
                 {
@@ -265,7 +316,7 @@ def run_isolated_scenarios(
             ]
 
         if resp_file.is_file():
-            raw_resp = resp_file.read_text(encoding="utf-8").strip()
+            raw_resp = _read_text_limited(resp_file).strip()
             if raw_resp:
                 payload = json.loads(raw_resp)
                 if payload.get("status") == "ok":
@@ -281,7 +332,7 @@ def run_isolated_scenarios(
     )
 
     traces: list[dict[str, Any]] = []
-    with tempfile.TemporaryDirectory(prefix="secagent-iso-") as tmp_dir:
+    with tempfile.TemporaryDirectory(prefix="secagent-iso-", ignore_cleanup_errors=True) as tmp_dir:
         tmp_path = Path(tmp_dir)
         if effective_workers <= 1 or len(scenario_dicts) == 1:
             for idx, scn in enumerate(scenario_dicts):

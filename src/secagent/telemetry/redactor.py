@@ -86,19 +86,35 @@ class PIIRedactor:
 
         return cls.CARD_PATTERN.sub(replace_card, text)
 
+    _MAX_DEPTH = 64
+
     @classmethod
-    def scrub_container(cls, obj: Any) -> Any:
+    def scrub_container(
+        cls,
+        obj: Any,
+        *,
+        max_depth: int = _MAX_DEPTH,
+        _depth: int = 0,
+    ) -> Any:
+        if _depth > max_depth:
+            raise ValueError(f"Container nesting exceeds maximum redaction depth ({max_depth})")
         if isinstance(obj, str):
             return cls.scrub_text(obj)
         if isinstance(obj, Mapping):
             return {
-                (cls.scrub_text(key) if isinstance(key, str) else key): cls.scrub_container(value)
+                (cls.scrub_text(key) if isinstance(key, str) else key): cls.scrub_container(
+                    value, max_depth=max_depth, _depth=_depth + 1
+                )
                 for key, value in obj.items()
             }
         if isinstance(obj, list):
-            return [cls.scrub_container(value) for value in obj]
+            return [
+                cls.scrub_container(value, max_depth=max_depth, _depth=_depth + 1) for value in obj
+            ]
         if isinstance(obj, tuple):
-            return tuple(cls.scrub_container(value) for value in obj)
+            return tuple(
+                cls.scrub_container(value, max_depth=max_depth, _depth=_depth + 1) for value in obj
+            )
         return obj
 
 

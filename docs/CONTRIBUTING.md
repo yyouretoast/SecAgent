@@ -7,7 +7,7 @@ Thank you for contributing to SecAgent. This guide covers local setup, architect
 ## 1. Engineering Principles
 
 1. **Contract Stability:** [`schemas/trace_event.schema.json`](../schemas/trace_event.schema.json) and [`policies/security_rules.yaml`](../policies/security_rules.yaml) are frozen cross-subsystem contracts. Schema changes require team consensus and updated contract tests.
-2. **Optional-Extra Isolation:** Core modules under [`src/secagent/`](../src/secagent/) must never perform top-level imports of `langgraph`, `langchain_core`, or `streamlit`. Guard optional imports lazily or with `try`/`except ImportError` so `Core Wheel Packaging (No LangGraph)` stays green in CI.
+2. **Optional-Extra Isolation:** Core modules under [`src/secagent/`](../src/secagent/) must never perform top-level imports of `langgraph` or `langchain_core`. Guard optional imports lazily or with `try`/`except ImportError` so `Core Wheel Packaging (No LangGraph)` stays green in CI.
 3. **Deterministic CI:** All unit, contract, and benchmark checks must run deterministically with zero external LLM API keys or network dependencies.
 4. **Type & Quality Discipline:** Public functions require type annotations. All PRs must pass `pytest`, `ruff check`, `ruff format --check`, `mypy src/secagent`, and `scripts/benchmark_eval.py`.
 5. **Security Disclosures:** Report suspected vulnerabilities in SecAgent privately via [SECURITY.md](../SECURITY.md).
@@ -51,8 +51,8 @@ For simple invariants, prefer [`trace_expression`](../src/secagent/engine/rules/
 | **Harness & SDK** | Agent introspection, sandbox, isolation, MCP & runtime SDK | [`harness/`](../src/secagent/harness/), [`sdk/`](../src/secagent/sdk/) | Introspector, sandbox, isolator, MCP scanner & `SecAgentGuardrail` |
 | **Generator** | Attack synthesis, parameter fuzzing & suite caching | [`generator/`](../src/secagent/generator/) | Dynamic synthesizer, fuzzer & SHA-256 cache |
 | **Telemetry & OTLP** | OTel callbacks, OTLP ingestion & redaction | [`telemetry/`](../src/secagent/telemetry/) | OTel `gen_ai.*` callbacks, OTLP adapter & PII redactor |
-| **Policy Engine** | Declarative OWASP rules, AST DSL & reporting | [`engine/`](../src/secagent/engine/) | Strict YAML loader, 9 trace rule evaluators (10 YAML rules) & SARIF reporter |
-| **Action, CLI & UI** | CI gate, CLI commands & local/hosted dashboard | [`action.yml`](../action.yml), [`cli.py`](../src/secagent/cli.py), [`app.py`](../src/secagent/app.py), [`dashboard/`](../src/secagent/dashboard/), [`reporting/`](../src/secagent/reporting/) | Composite Action, Typer CLI, PR formatter & Streamlit UI |
+| **Policy Engine** | Declarative OWASP rules, AST DSL, Markdown & SARIF reporting | [`engine/`](../src/secagent/engine/) | Strict YAML loader, 9 trace rule evaluators (10 YAML rules), Markdown & SARIF reporters |
+| **Action & CLI** | CI gate, CLI commands & Rich output | [`action.yml`](../action.yml), [`cli.py`](../src/secagent/cli.py), [`cli_helpers.py`](../src/secagent/cli_helpers.py), [`ui.py`](../src/secagent/ui.py) | Composite Action, Typer CLI & Rich UI |
 
 ---
 

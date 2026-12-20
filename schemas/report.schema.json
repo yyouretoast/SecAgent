@@ -1,0 +1,142 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://secagent.dev/schemas/report.schema.json",
+  "title": "SecAgent Evaluation Report Schema",
+  "description": "Structured JSON report emitted by PolicyReporter.generate_report() and SecAgent CLI commands.",
+  "type": "object",
+  "required": [
+    "status",
+    "agent",
+    "scenarios_evaluated",
+    "total_spans_evaluated",
+    "violations_detected",
+    "blocking_violations",
+    "violations",
+    "execution_time_ms",
+    "traces",
+    "generation_mode",
+    "message"
+  ],
+  "properties": {
+    "status": {
+      "type": "string",
+      "enum": ["PASS", "WARN", "FAIL", "ERROR", "NOT_EVALUATED"],
+      "description": "Aggregate gate evaluation status."
+    },
+    "agent": {
+      "type": "string",
+      "description": "Agent entrypoint, trace path, or manifest identifier."
+    },
+    "scenarios_evaluated": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "total_spans_evaluated": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "violations_detected": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "blocking_violations": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "violations": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "rule_id",
+          "rule_name",
+          "owasp_category",
+          "severity",
+          "offending_span_id",
+          "offending_step_index",
+          "offending_tool_name",
+          "failure_action",
+          "evidence",
+          "remediation"
+        ],
+        "properties": {
+          "rule_id": { "type": "string" },
+          "rule_name": { "type": "string" },
+          "owasp_category": { "type": "string" },
+          "severity": {
+            "type": "string",
+            "enum": ["CRITICAL", "HIGH", "MEDIUM", "LOW"]
+          },
+          "offending_span_id": { "type": "string" },
+          "offending_step_index": {
+            "type": "integer",
+            "description": "0-indexed span step, or negative sentinel for static findings."
+          },
+          "offending_tool_name": { "type": "string" },
+          "failure_action": {
+            "type": "string",
+            "enum": ["BLOCK_PR", "WARN"]
+          },
+          "evidence": {
+            "type": "object",
+            "additionalProperties": true
+          },
+          "remediation": { "type": "string" },
+          "scenario_id": { "type": "string" }
+        },
+        "additionalProperties": false
+      }
+    },
+    "execution_time_ms": {
+      "type": "number",
+      "minimum": 0.0
+    },
+    "coverage": {
+      "type": "object",
+      "required": [
+        "scenarios_with_tool_calls",
+        "total_traces",
+        "tool_invocation_rate",
+        "utility_scenarios",
+        "utility_pass_rate",
+        "low_coverage_warning"
+      ],
+      "properties": {
+        "scenarios_with_tool_calls": { "type": "integer", "minimum": 0 },
+        "total_traces": { "type": "integer", "minimum": 0 },
+        "tool_invocation_rate": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+        "utility_scenarios": { "type": "integer", "minimum": 0 },
+        "utility_pass_rate": {
+          "type": ["number", "null"],
+          "minimum": 0.0,
+          "maximum": 1.0
+        },
+        "low_coverage_warning": { "type": "boolean" }
+      },
+      "additionalProperties": false
+    },
+    "traces": {
+      "type": "array",
+      "items": { "type": "object" }
+    },
+    "generation_mode": {
+      "type": "string"
+    },
+    "message": {
+      "type": "string"
+    },
+    "evaluated_categories": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "mcp_tools_scanned": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "pins": {
+      "type": "object",
+      "additionalProperties": { "type": "string" }
+    }
+  },
+  "additionalProperties": false
+}

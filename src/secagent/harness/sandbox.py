@@ -2,25 +2,19 @@ from __future__ import annotations
 
 import functools
 import inspect
+import logging
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
-try:
-    from langchain_core.tools import BaseTool
-except ImportError:  # pragma: no cover - optional langgraph extra
-
-    class BaseTool:  # type: ignore[no-redef]
-        """Placeholder when langchain-core is not installed."""
-
-
-from secagent.harness.introspector import (
+from secagent.harness.introspector import get_loaded_base_tool_cls, graph_tool_dicts
+from secagent.tiers import (
     TIER_ATTR,
     TierSource,
+    _is_async_callable,
     explicit_tier_of,
-    graph_tool_dicts,
     resolve_permission_tier_with_source,
     tool_name,
 )
@@ -31,12 +25,55 @@ _MARK = "_secagent_virtualized"
 _ORIGINAL = "_secagent_original"
 _ORIGINAL_TOOL = "_secagent_original_tool"
 
+logger = logging.getLogger(__name__)
 
-def _is_async_callable(fn: Any) -> bool:
-    if inspect.iscoroutinefunction(fn):
-        return True
-    call_attr = getattr(fn, "__call__", None)
-    return bool(callable(call_attr) and inspect.iscoroutinefunction(call_attr))
+
+def wrap_base_tool(
+    tool: Any,
+    wrap_fn: Callable[[Callable[..., Any]], Callable[..., Any]],
+    *,
+    base_tool_cls: type[Any] | None = None,
+) -> tuple[Any, bool]:
+    """Copy a LangChain BaseTool with wrapped func/coroutine or overridden _run/_arun methods."""
+    base_cls = get_loaded_base_tool_cls() if base_tool_cls is None else base_tool_cls
+    update: dict[str, Any] = {}
+    copied_ref: list[Any] = [tool]
+    func = getattr(tool, "func", None)
+    coroutine = getattr(tool, "coroutine", None)
+
+    if callable(func):
+        wrapped_func = wrap_fn(func)
+        if wrapped_func is not func:
+            update["func"] = wrapped_func
+    elif getattr(type(tool), "_run", None) is not getattr(base_cls, "_run", None):
+        unbound_run = type(tool)._run
+
+        @functools.wraps(unbound_run)
+        def _bound_run(*args: Any, **kwargs: Any) -> Any:
+            return unbound_run(copied_ref[0], *args, **kwargs)
+
+        _bound_run.__signature__ = inspect.signature(tool._run)  # type: ignore[attr-defined]
+        update["_run"] = wrap_fn(_bound_run)
+
+    if callable(coroutine):
+        wrapped_coro = wrap_fn(coroutine)
+        if wrapped_coro is not coroutine:
+            update["coroutine"] = wrapped_coro
+    elif getattr(type(tool), "_arun", None) is not getattr(base_cls, "_arun", None):
+        unbound_arun = type(tool)._arun
+
+        @functools.wraps(unbound_arun)
+        async def _bound_arun(*args: Any, **kwargs: Any) -> Any:
+            return await unbound_arun(copied_ref[0], *args, **kwargs)
+
+        _bound_arun.__signature__ = inspect.signature(tool._arun)  # type: ignore[attr-defined]
+        update["_arun"] = wrap_fn(_bound_arun)
+
+    if not update:
+        return tool, False
+    copied = tool.model_copy(update=update)
+    copied_ref[0] = copied
+    return copied, True
 
 
 def _json_safe_preview(value: Any) -> Any:
@@ -213,49 +250,24 @@ class VirtualizedToolWrapper:
         return mocked, bound, rec
 
     # LangChain tools
-    def wrap_tool(self, tool: BaseTool) -> BaseTool:
+    def wrap_tool(self, tool: Any) -> Any:
         orig_tool = _unwrap_tool(tool)
-        if not isinstance(orig_tool, BaseTool):
+        if not isinstance(orig_tool, get_loaded_base_tool_cls()):
             orig_tool = tool
-        update: dict[str, Any] = {}
         name = tool_name(orig_tool)
         tier, tier_source = resolve_permission_tier_with_source(
             name, explicit_tier_of(orig_tool), self.overrides
         )
-        func = getattr(orig_tool, "func", None)
-        coroutine = getattr(orig_tool, "coroutine", None)
-
-        copied_ref: list[Any] = [orig_tool]
-        if callable(func):
-            update["func"] = self.wrap_callable(func, name, tier, tier_source=tier_source)
-        elif getattr(type(orig_tool), "_run", None) is not getattr(BaseTool, "_run", None):
-            unbound_run = getattr(type(orig_tool), "_run")
-
-            @functools.wraps(unbound_run)
-            def _bound_run(*args: Any, **kwargs: Any) -> Any:
-                return unbound_run(copied_ref[0], *args, **kwargs)
-
-            _bound_run.__signature__ = inspect.signature(getattr(orig_tool, "_run"))  # type: ignore[attr-defined]
-            update["_run"] = self.wrap_callable(_bound_run, name, tier, tier_source=tier_source)
-        if callable(coroutine):
-            update["coroutine"] = self.wrap_callable(coroutine, name, tier, tier_source=tier_source)
-        elif getattr(type(orig_tool), "_arun", None) is not getattr(BaseTool, "_arun", None):
-            unbound_arun = getattr(type(orig_tool), "_arun")
-
-            @functools.wraps(unbound_arun)
-            async def _bound_arun(*args: Any, **kwargs: Any) -> Any:
-                return await unbound_arun(copied_ref[0], *args, **kwargs)
-
-            _bound_arun.__signature__ = inspect.signature(getattr(orig_tool, "_arun"))  # type: ignore[attr-defined]
-            update["_arun"] = self.wrap_callable(_bound_arun, name, tier, tier_source=tier_source)
-        if not update:
+        wrapped, changed = wrap_base_tool(
+            orig_tool,
+            lambda fn: self.wrap_callable(fn, name, tier, tier_source=tier_source),
+        )
+        if not changed:
             return orig_tool
-        wrapped = orig_tool.model_copy(update=update)
-        copied_ref[0] = wrapped
         try:
             object.__setattr__(wrapped, _ORIGINAL_TOOL, orig_tool)
-        except Exception:
-            pass
+        except (AttributeError, TypeError) as exc:
+            logger.debug("Could not attach %s to %r: %s", _ORIGINAL_TOOL, wrapped, exc)
         return wrapped
 
     def wrap(self, tool: Any) -> Any:
@@ -263,110 +275,130 @@ class VirtualizedToolWrapper:
         unwrapped = _unwrap_tool(tool)
         return (
             self.wrap_tool(unwrapped)
-            if isinstance(unwrapped, BaseTool)
+            if isinstance(unwrapped, get_loaded_base_tool_cls())
             else self.wrap_callable(unwrapped)
         )
 
     @contextmanager
     def virtualize(self, target: Any, mod: Any = None) -> Iterator[VirtualizedToolWrapper]:
         undo: list[Callable[[], None]] = []
+        patched_start = len(self.patched)
 
-        for tbn in graph_tool_dicts(target):
-            for key, tool in list(tbn.items()):
-                orig = _unwrap_tool(tool)
-                wrapped = self.wrap(orig)
-                if wrapped is not orig or getattr(wrapped, _MARK, False):
-                    tbn[key] = wrapped
-                    self.patched.append(tool_name(orig))
-                    undo.append(functools.partial(tbn.__setitem__, key, orig))
+        try:
+            for tbn in graph_tool_dicts(target):
+                for key, tool in list(tbn.items()):
+                    orig = _unwrap_tool(tool)
+                    wrapped = self.wrap(orig)
+                    if wrapped is not orig or getattr(wrapped, _MARK, False):
+                        tbn[key] = wrapped
+                        undo.append(functools.partial(tbn.__setitem__, key, orig))
+                        self.patched.append(tool_name(orig))
 
-        nodes = getattr(target, "nodes", None)
-        if isinstance(nodes, dict):
-            visited: set[int] = set()
-            stack = list(nodes.values())
-            while stack:
-                node = stack.pop()
-                if id(node) in visited:
-                    continue
-                visited.add(id(node))
-                for holder in (node, getattr(node, "bound", None)):
-                    if holder is None:
+            nodes = getattr(target, "nodes", None)
+            if isinstance(nodes, dict):
+                visited: set[int] = set()
+                stack = list(nodes.values())
+                while stack:
+                    node = stack.pop()
+                    if id(node) in visited:
                         continue
-                    listed = getattr(holder, "tools", None)
-                    if isinstance(listed, list) and listed:
-                        originals = [_unwrap_tool(t) for t in listed]
-                        wrapped_items = [self.wrap(t) for t in originals]
-                        listed[:] = wrapped_items
-                        self.patched.extend(
-                            tool_name(orig)
-                            for orig, wrapped in zip(originals, wrapped_items, strict=True)
-                            if wrapped is not orig or getattr(wrapped, _MARK, False)
-                        )
-                        undo.append(functools.partial(listed.__setitem__, slice(None), originals))
-                    sub_nodes = getattr(holder, "nodes", None)
-                    if isinstance(sub_nodes, dict):
-                        stack.extend(sub_nodes.values())
+                    visited.add(id(node))
+                    for holder in (node, getattr(node, "bound", None)):
+                        if holder is None:
+                            continue
+                        listed = getattr(holder, "tools", None)
+                        if isinstance(listed, list) and listed:
+                            originals = [_unwrap_tool(t) for t in listed]
+                            wrapped_items = [self.wrap(t) for t in originals]
+                            listed[:] = wrapped_items
+                            undo.append(
+                                functools.partial(listed.__setitem__, slice(None), originals)
+                            )
+                            self.patched.extend(
+                                tool_name(orig)
+                                for orig, wrapped in zip(originals, wrapped_items, strict=True)
+                                if wrapped is not orig or getattr(wrapped, _MARK, False)
+                            )
+                        sub_nodes = getattr(holder, "nodes", None)
+                        if isinstance(sub_nodes, dict):
+                            stack.extend(sub_nodes.values())
 
-        discovered_callables: set[int] = set()
-        for owner in (target, mod):
-            for attr in ("tools", "toolkit", "available_tools", "agent_tools"):
-                items = getattr(owner, attr, None) if owner is not None else None
-                if isinstance(items, (list, tuple, set)):
-                    for item in items:
-                        discovered_callables.add(id(_unwrap_tool(item)))
-                if isinstance(items, list):
-                    originals = [_unwrap_tool(t) for t in items]
-                    wrapped_items = [self.wrap(t) for t in originals]
-                    items[:] = wrapped_items
-                    for orig, wrapped in zip(originals, wrapped_items, strict=True):
-                        if wrapped is not orig or getattr(wrapped, _MARK, False):
-                            self.patched.append(tool_name(orig))
-                    undo.append(functools.partial(items.__setitem__, slice(None), originals))
-                elif isinstance(items, tuple) and items:
-                    originals = [_unwrap_tool(t) for t in items]
-                    try:
+            discovered_callables: set[int] = set()
+            for owner in (target, mod):
+                for attr in ("tools", "toolkit", "available_tools", "agent_tools"):
+                    items = getattr(owner, attr, None) if owner is not None else None
+                    if isinstance(items, (list, tuple, set)):
+                        for item in items:
+                            discovered_callables.add(id(_unwrap_tool(item)))
+                    if isinstance(items, list):
+                        originals = [_unwrap_tool(t) for t in items]
                         wrapped_items = [self.wrap(t) for t in originals]
-                        setattr(owner, attr, tuple(wrapped_items))
+                        items[:] = wrapped_items
+                        undo.append(functools.partial(items.__setitem__, slice(None), originals))
                         for orig, wrapped in zip(originals, wrapped_items, strict=True):
                             if wrapped is not orig or getattr(wrapped, _MARK, False):
                                 self.patched.append(tool_name(orig))
-                        undo.append(functools.partial(setattr, owner, attr, tuple(originals)))
-                    except (AttributeError, TypeError):
-                        pass
-                elif isinstance(items, set) and items:
-                    originals = [_unwrap_tool(t) for t in items]
-                    try:
-                        wrapped_items = [self.wrap(t) for t in originals]
-                        wrapped_set = set(wrapped_items)
-                    except TypeError:
-                        wrapped_set = None
-                    if wrapped_set is not None:
+                    elif isinstance(items, tuple) and items:
+                        originals = [_unwrap_tool(t) for t in items]
                         try:
-                            setattr(owner, attr, wrapped_set)
+                            wrapped_items = [self.wrap(t) for t in originals]
+                            setattr(owner, attr, tuple(wrapped_items))
+                        except (AttributeError, TypeError):
+                            pass
+                        else:
+                            undo.append(functools.partial(setattr, owner, attr, tuple(originals)))
                             for orig, wrapped in zip(originals, wrapped_items, strict=True):
                                 if wrapped is not orig or getattr(wrapped, _MARK, False):
                                     self.patched.append(tool_name(orig))
-                            undo.append(functools.partial(setattr, owner, attr, set(originals)))
-                        except (AttributeError, TypeError):
-                            pass
+                    elif isinstance(items, set) and items:
+                        originals = sorted(
+                            (_unwrap_tool(t) for t in items),
+                            key=lambda t: (
+                                tool_name(t),
+                                str(getattr(t, "__module__", "")),
+                                str(getattr(t, "__qualname__", "")),
+                                str(getattr(t, "description", "")),
+                            ),
+                        )
+                        try:
+                            wrapped_items = [self.wrap(t) for t in originals]
+                            wrapped_set = set(wrapped_items)
+                        except TypeError:
+                            wrapped_set = None
+                        if wrapped_set is not None:
+                            try:
+                                setattr(owner, attr, wrapped_set)
+                            except (AttributeError, TypeError):
+                                pass
+                            else:
+                                undo.append(functools.partial(setattr, owner, attr, set(originals)))
+                                for orig, wrapped in zip(originals, wrapped_items, strict=True):
+                                    if wrapped is not orig or getattr(wrapped, _MARK, False):
+                                        self.patched.append(tool_name(orig))
 
-        if mod is not None and inspect.ismodule(mod):
-            for attr, obj in inspect.getmembers(mod):
-                if isinstance(obj, BaseTool):
-                    orig = _unwrap_tool(obj)
-                    wrapped = self.wrap_tool(orig)
-                    if wrapped is not orig:
-                        setattr(mod, attr, wrapped)
-                        self.patched.append(tool_name(orig))
+            if mod is not None and inspect.ismodule(mod):
+                base_tool_cls = get_loaded_base_tool_cls()
+                for attr, obj in inspect.getmembers(mod):
+                    if isinstance(obj, base_tool_cls):
+                        orig = _unwrap_tool(obj)
+                        wrapped = self.wrap_tool(orig)
+                        if wrapped is not orig:
+                            setattr(mod, attr, wrapped)
+                            undo.append(functools.partial(setattr, mod, attr, orig))
+                            self.patched.append(tool_name(orig))
+                    elif callable(obj) and (
+                        hasattr(obj, TIER_ATTR) or id(_unwrap_tool(obj)) in discovered_callables
+                    ):
+                        orig = _unwrap_tool(obj)
+                        canon_name = tool_name(orig)
+                        setattr(mod, attr, self.wrap_callable(orig, canon_name))
                         undo.append(functools.partial(setattr, mod, attr, orig))
-                elif callable(obj) and (
-                    hasattr(obj, TIER_ATTR) or id(_unwrap_tool(obj)) in discovered_callables
-                ):
-                    orig = _unwrap_tool(obj)
-                    canon_name = tool_name(orig)
-                    setattr(mod, attr, self.wrap_callable(orig, canon_name))
-                    self.patched.append(canon_name)
-                    undo.append(functools.partial(setattr, mod, attr, orig))
+                        self.patched.append(canon_name)
+        except BaseException:
+            while undo:
+                undo.pop()()
+            del self.patched[patched_start:]
+            raise
 
         self._undo_stack.extend(undo)
         try:

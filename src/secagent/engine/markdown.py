@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import json
-from typing import Any
+from collections.abc import Mapping, Sequence
+from typing import Any, Protocol
 
 MAX_GITHUB_COMMENT_LENGTH = 65000
 COMMENT_MARKER = "<!-- secagent-security-gate -->"
@@ -31,8 +32,18 @@ def escape_cell(value: Any) -> str:
     )
 
 
+class _ReportLike(Protocol):
+    """Structural interface for object-style evaluation results."""
+
+    @property
+    def status(self) -> str: ...
+
+    @property
+    def violations(self) -> Sequence[Any]: ...
+
+
 def format_markdown_report(
-    result: Any,
+    result: Mapping[str, Any] | _ReportLike,
     agent_name: str = "",
     scenarios_evaluated: int = 0,
     report_path: str = "report.json",
@@ -133,7 +144,7 @@ def format_markdown_report(
                 for v in sorted_violations
             )
         )
-    display_status = "WARN" if warn_only else status
+    display_status = "WARN" if (status == "WARN" or warn_only) else status
 
     header = (
         f"{COMMENT_MARKER}\n"
@@ -207,7 +218,7 @@ def format_markdown_report(
         if len(body) + len(details_block) <= MAX_GITHUB_COMMENT_LENGTH:
             body += details_block
 
-    footer = f"\n*Inspect trace waterfall locally: `secagent serve --report {safe_report_path}`*\n"
+    footer = f"\n*Full details recorded in `{safe_report_path}`.*\n"
     if len(body) + len(footer) <= MAX_GITHUB_COMMENT_LENGTH:
         body += footer
 

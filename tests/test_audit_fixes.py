@@ -619,12 +619,7 @@ def test_cli_validation_trace_exclusivity_missing_policies_serve_dir_and_fuzz_cl
     assert res_missing.exit_code == 1
     assert "Policy file not found" in res_missing.stdout
 
-    # 4. serve rejects directory passed as --report
-    res_dir = runner.invoke(cli_app, ["serve", "--report", str(tmp_path)])
-    assert res_dir.exit_code == 1
-    assert "Report file not found" in res_dir.stdout
-
-    # 5. fuzz prunes stale FUZZ-*.json files on subsequent smaller run
+    # 4. fuzz prunes stale FUZZ-*.json files on subsequent smaller run
     fuzz_dir = tmp_path / "fuzz_clean"
     r1 = runner.invoke(cli_app, ["fuzz", "--iterations", "6", "--output-dir", str(fuzz_dir)])
     assert r1.exit_code == 0
@@ -633,84 +628,6 @@ def test_cli_validation_trace_exclusivity_missing_policies_serve_dir_and_fuzz_cl
     assert r2.exit_code == 0
     assert not (fuzz_dir / "FUZZ-006.json").exists()
     assert (fuzz_dir / "FUZZ-002.json").is_file()
-
-
-def test_dashboard_warn_only_external_trace_and_mcp_removed_pins(tmp_path: Path, monkeypatch):
-    import json
-
-    pytest.importorskip("streamlit")
-    from streamlit.testing.v1 import AppTest
-
-    app_path = ROOT_DIR / "src" / "secagent" / "app.py"
-
-    # Non-blocking WARN report renders warning banner instead of error
-    warn_report = tmp_path / "warn_report.json"
-    warn_report.write_text(
-        json.dumps(
-            {
-                "status": "FAIL",
-                "agent": "demo:app",
-                "generation_mode": "external_trace",
-                "scenarios_evaluated": 1,
-                "blocking_violations": 0,
-                "violations": [
-                    {
-                        "rule_id": "POL-ASI08-001",
-                        "severity": "MEDIUM",
-                        "owasp_category": "ASI08: Cascading Failures",
-                        "offending_span_id": "s1",
-                        "offending_step_index": 0,
-                        "offending_tool_name": "check_health",
-                        "failure_action": "WARN",
-                        "remediation": "Cap retries.",
-                    }
-                ],
-                "traces": [],
-            }
-        ),
-        encoding="utf-8",
-    )
-    monkeypatch.setattr(sys, "argv", ["app.py", "--report", str(warn_report)])
-    at = AppTest.from_file(str(app_path)).run(timeout=15)
-    assert not at.exception
-    assert any("WARN" in w.value for w in at.warning)
-    assert any("ASI04 –" in md.value for md in at.markdown)
-
-    # MCP removed pinned tool appears in pins inventory table
-    mcp_report = tmp_path / "mcp_removed.json"
-    mcp_report.write_text(
-        json.dumps(
-            {
-                "status": "FAIL",
-                "agent": "mcp.json",
-                "generation_mode": "mcp_manifest",
-                "scenarios_evaluated": 1,
-                "pins": {"keep_tool": "abc123"},
-                "violations": [
-                    {
-                        "rule_id": "POL-ASI04-002",
-                        "severity": "HIGH",
-                        "owasp_category": "ASI04: Agentic Supply Chain Vulnerabilities",
-                        "offending_span_id": "mcp-pin:dropped_tool",
-                        "offending_step_index": -1,
-                        "offending_tool_name": "dropped_tool",
-                        "failure_action": "BLOCK_PR",
-                        "evidence": {
-                            "reason": "mcp_tool_pin_removed",
-                            "expected_sha256": "deadbeef1234",
-                        },
-                        "remediation": "Verify removal.",
-                    }
-                ],
-            }
-        ),
-        encoding="utf-8",
-    )
-    monkeypatch.setattr(sys, "argv", ["app.py", "--report", str(mcp_report)])
-    at_mcp = AppTest.from_file(str(app_path)).run(timeout=15)
-    assert not at_mcp.exception
-    assert len(at_mcp.table) == 1
-    assert "dropped_tool" in str(at_mcp.table[0].value)
 
 
 def test_vulnerable_scripted_agent_triggers_live_toxic_flow_violation(tmp_path: Path):

@@ -12,7 +12,8 @@ import pytest
 from jsonschema import ValidationError
 from typer.testing import CliRunner
 
-from secagent.cli import _execute_scenarios_with_telemetry, app
+from secagent.cli import app
+from secagent.harness.executor import execute_scenarios_with_telemetry
 from secagent.harness.sandbox import ToolCallRecord
 from secagent.sdk import permission
 from secagent.telemetry.exporter import TraceExporter
@@ -35,7 +36,7 @@ def test_fallback_handles_sandbox_tool_call_record_without_extra_attributes():
     gen = ScenarioGenerator()
     agent = GenericAgent()
     tools = gen.introspect_tools(agent.tools)
-    traces = _execute_scenarios_with_telemetry(
+    traces = execute_scenarios_with_telemetry(
         agent,
         None,
         tools,
@@ -75,7 +76,7 @@ def test_tool_call_record_fallback_serializes_list_output_from_custom_record(mon
         def invoke(self, state, config=None):
             return None
 
-    traces = _execute_scenarios_with_telemetry(
+    traces = execute_scenarios_with_telemetry(
         DummyTarget(),
         None,
         [],
@@ -160,7 +161,7 @@ def test_telemetry_surfaces_schema_validation_errors(monkeypatch):
     monkeypatch.setattr("secagent.telemetry.exporter.TraceExporter.validate", fail_validate)
 
     with pytest.raises(ValidationError, match="invalid trace"):
-        _execute_scenarios_with_telemetry(
+        execute_scenarios_with_telemetry(
             DummyTarget(),
             None,
             [],
@@ -190,7 +191,7 @@ def test_interrupt_payloads_are_normalized_to_gate_hitl_spans():
     gen = ScenarioGenerator()
     agent = InterruptAgent()
     tools = gen.introspect_tools(agent.tools)
-    traces = _execute_scenarios_with_telemetry(
+    traces = execute_scenarios_with_telemetry(
         agent,
         None,
         tools,

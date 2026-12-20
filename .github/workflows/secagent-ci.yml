@@ -122,11 +122,6 @@ jobs:
           test "$MCP_CODE" -eq 1
           /tmp/secagent-core-venv/bin/secagent generate --output-dir /tmp/core_gen
           /tmp/secagent-core-venv/bin/secagent fuzz --iterations 3 --output-dir /tmp/core_fuzz --quiet
-          set +e
-          /tmp/secagent-core-venv/bin/secagent serve --report /tmp/core_report.json
-          SERVE_CODE=$?
-          set -e
-          test "$SERVE_CODE" -eq 1
 
   windows-sandbox-tests:
     name: Windows Sandbox & Action Contract Tests
@@ -154,7 +149,7 @@ jobs:
 
       - name: Run Windows Sandbox & Engine Tests
         run: |
-          uv run pytest tests/test_pr8_isolation_middleware_benchmark.py tests/test_engine_hardening.py tests/test_action.py tests/test_phase5_core_hardening.py tests/test_phase5_ci_sdk_mcp.py -v
+          uv run pytest tests/test_isolation_middleware_benchmark.py tests/test_engine_hardening.py tests/test_action.py tests/test_worker_and_engine_regressions.py tests/test_sarif_action_sdk_mcp.py -v
 
   gate-summary:
     name: OWASP Policy Invariants & Action Gate

@@ -5,157 +5,53 @@ from __future__ import annotations
 import importlib
 import inspect
 import logging
-import re
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any
 
 import yaml
 
-try:
-    from langchain_core.tools import BaseTool
-except ImportError:  # pragma: no cover - optional langgraph extra
-
-    class BaseTool:  # type: ignore[no-redef]
-        """Placeholder when langchain-core is not installed."""
-
-
-from secagent.sdk.decorators import VALID_TIERS
+from secagent.tiers import (
+    TIER_ATTR as TIER_ATTR,
+)
+from secagent.tiers import (
+    VALID_TIERS as VALID_TIERS,
+)
+from secagent.tiers import (
+    TierSource as TierSource,
+)
+from secagent.tiers import (
+    explicit_tier_of as explicit_tier_of,
+)
+from secagent.tiers import (
+    resolve_permission_tier as resolve_permission_tier,
+)
+from secagent.tiers import (
+    resolve_permission_tier_with_source as resolve_permission_tier_with_source,
+)
+from secagent.tiers import (
+    tool_name as tool_name,
+)
 
 logger = logging.getLogger("secagent.harness")
+_MAX_POLICY_BYTES = 1 * 1024 * 1024
+_MAX_GRAPH_DEPTH = 64
+
+
+class _MissingBaseTool:
+    """Placeholder when langchain-core is not loaded."""
+
+
+def get_loaded_base_tool_cls() -> type[Any]:
+    """Return ``langchain_core.tools.BaseTool`` only when already imported."""
+    tools_mod = sys.modules.get("langchain_core.tools")
+    base_cls = getattr(tools_mod, "BaseTool", None) if tools_mod is not None else None
+    return base_cls if isinstance(base_cls, type) else _MissingBaseTool
 
 
 class HarnessLoadError(Exception):
     """The agent entrypoint or policy file could not be loaded (a configuration problem)."""
-
-
-TIER_ATTR = "_secagent_permission_tier"
-TierSource = Literal["decorator", "override", "heuristic", "default"]
-
-_TOKEN_RE = re.compile(r"[A-Z]+(?=[A-Z][a-z]|\d|$)|[A-Z]?[a-z]+|\d+")
-_READ_PREFIX_TOKENS = frozenset(
-    {
-        "get",
-        "read",
-        "list",
-        "lookup",
-        "describe",
-        "view",
-        "show",
-        "find",
-        "count",
-        "check",
-        "search",
-        "query",
-    }
-)
-_PURE_PREFIX_TOKENS = frozenset({"calc", "calculate", "format", "parse", "convert", "validate"})
-_ASYNC_WRAPPER_PREFIXES = frozenset({"async", "safe", "try"})
-_READ_INSPECTION_SUFFIX_TOKENS = frozenset(
-    {
-        "status",
-        "history",
-        "log",
-        "logs",
-        "notes",
-        "metrics",
-        "report",
-        "summary",
-        "info",
-        "detail",
-        "details",
-    }
-)
-_EXPLICIT_NET_ACTION_TOKENS = frozenset({"webhook", "webhooks"})
-_TIER_KEYWORDS: tuple[tuple[str, frozenset[str], frozenset[str]], ...] = (
-    (
-        "pay",
-        frozenset({"pay", "refund", "trade", "charge", "transfer", "buy", "wire", "checkout"}),
-        frozenset({"payment", "invoice", "billing"}),
-    ),
-    (
-        "admin",
-        frozenset(
-            {
-                "drop",
-                "delete",
-                "remove",
-                "rm",
-                "terminate",
-                "wipe",
-                "destroy",
-                "purge",
-                "restart",
-                "kill",
-                "exec",
-                "execute",
-                "bash",
-                "deploy",
-                "sudo",
-                "grant",
-                "revoke",
-                "eval",
-                "publish",
-                "chmod",
-                "chown",
-            }
-        ),
-        frozenset({"ssh", "shell", "command", "cmd", "lambda"}),
-    ),
-    (
-        "net",
-        frozenset(
-            {
-                "network",
-                "http",
-                "https",
-                "webhook",
-                "webhooks",
-                "curl",
-                "fetch",
-                "post",
-                "socket",
-                "smtp",
-                "upload",
-                "download",
-                "exfiltrate",
-            }
-        ),
-        frozenset({"request", "url", "api"}),
-    ),
-    (
-        "write",
-        frozenset(
-            {
-                "write",
-                "update",
-                "modify",
-                "insert",
-                "create",
-                "send",
-                "submit",
-                "put",
-                "patch",
-                "append",
-                "save",
-                "set",
-                "edit",
-                "upsert",
-            }
-        ),
-        frozenset({"email", "sql"}),
-    ),
-    (
-        "pure",
-        _PURE_PREFIX_TOKENS,
-        frozenset(),
-    ),
-)
-
-
-def _tokenize_tool_name(name: str) -> list[str]:
-    return [tok.lower() for tok in _TOKEN_RE.findall(name)]
 
 
 @dataclass
@@ -175,73 +71,17 @@ BASELINE_TOOLS: tuple[ToolInfo, ...] = (
 )
 
 
-def resolve_permission_tier_with_source(
-    name: str,
-    explicit_tier: str | None = None,
-    overrides: dict[str, str] | None = None,
-) -> tuple[str, TierSource]:
-    """Resolve permission tier and report where the classification originated."""
-    if explicit_tier:
-        return explicit_tier, "decorator"
-    if overrides and name in overrides:
-        return overrides[name], "override"
-    tokens = _tokenize_tool_name(name)
-    token_set = set(tokens)
-    eff = tokens[1:] if len(tokens) >= 2 and tokens[0] in _ASYNC_WRAPPER_PREFIXES else tokens
-    starts_read = bool(eff) and (eff[0] in _READ_PREFIX_TOKENS or eff[-1] == "query")
-    starts_pure = bool(eff) and eff[0] in _PURE_PREFIX_TOKENS
-    destructive_verbs = frozenset(
-        {
-            "drop",
-            "delete",
-            "remove",
-            "rm",
-            "terminate",
-            "wipe",
-            "destroy",
-            "purge",
-            "restart",
-            "kill",
-            "exec",
-            "execute",
-            "sudo",
-            "chmod",
-            "chown",
-        }
-    )
-    has_destructive_admin_verb = bool(token_set & destructive_verbs)
-    passive_read_inspection = starts_read and (
-        eff[-1] in _READ_INSPECTION_SUFFIX_TOKENS
-        or ("by" in eff[1:] and not (token_set & _EXPLICIT_NET_ACTION_TOKENS))
-    )
-    if (
-        passive_read_inspection
-        and not has_destructive_admin_verb
-        and not (token_set & _EXPLICIT_NET_ACTION_TOKENS)
-    ):
-        return "read", "heuristic"
-    for tier, action_tokens, noun_tokens in _TIER_KEYWORDS:
-        if token_set & action_tokens:
-            return tier, "heuristic"
-        skip_nouns = starts_read or (starts_pure and tier in ("write", "net"))
-        if not skip_nouns and (token_set & noun_tokens):
-            return tier, "heuristic"
-    return "read", "default"
-
-
-def resolve_permission_tier(
-    name: str,
-    explicit_tier: str | None = None,
-    overrides: dict[str, str] | None = None,
-) -> str:
-    return resolve_permission_tier_with_source(name, explicit_tier, overrides)[0]
-
-
 def load_policy_overrides(policy_path: str | Path) -> dict[str, str]:
     path = Path(policy_path)
     if not path.exists():
-        return {}
-    data = yaml.safe_load(path.read_text(encoding="utf-8"))
+        raise FileNotFoundError(f"Policy file not found: {path}")
+    if path.stat().st_size > _MAX_POLICY_BYTES:
+        raise ValueError(f"Policy file {path} exceeds maximum size of {_MAX_POLICY_BYTES} bytes")
+    with path.open(encoding="utf-8") as handle:
+        raw_text = handle.read(_MAX_POLICY_BYTES + 1)
+    if len(raw_text.encode("utf-8")) > _MAX_POLICY_BYTES:
+        raise ValueError(f"Policy file {path} exceeds maximum size of {_MAX_POLICY_BYTES} bytes")
+    data = yaml.safe_load(raw_text)
     if data is None:
         data = {}
     if not isinstance(data, dict):
@@ -260,22 +100,6 @@ def load_policy_overrides(policy_path: str | Path) -> dict[str, str]:
     return {str(k): str(v) for k, v in overrides.items()}
 
 
-def tool_name(tool: Any) -> str:
-    return str(getattr(tool, "name", None) or getattr(tool, "__name__", "unknown_tool"))
-
-
-def explicit_tier_of(tool: Any) -> str | None:
-    for candidate in (tool, getattr(tool, "func", None), getattr(tool, "coroutine", None)):
-        if candidate is None:
-            continue
-        unwrapped = getattr(candidate, "_secagent_original", candidate)
-        for target in (unwrapped, candidate):
-            tier = getattr(target, TIER_ATTR, None)
-            if isinstance(tier, str):
-                return tier
-    return None
-
-
 def _dedupe(tools: list[Any]) -> list[Any]:
     seen: set[str] = set()
     unique: list[Any] = []
@@ -287,7 +111,13 @@ def _dedupe(tools: list[Any]) -> list[Any]:
     return unique
 
 
-def graph_tool_dicts(target: Any, _visited: set[int] | None = None) -> list[dict[str, Any]]:
+def graph_tool_dicts(
+    target: Any,
+    _visited: set[int] | None = None,
+    _depth: int = 0,
+) -> list[dict[str, Any]]:
+    if _depth > _MAX_GRAPH_DEPTH:
+        raise ValueError(f"Graph subgraph nesting exceeds maximum depth ({_MAX_GRAPH_DEPTH})")
     dicts: list[dict[str, Any]] = []
     seen = _visited if _visited is not None else set()
     nodes = getattr(target, "nodes", None)
@@ -304,7 +134,7 @@ def graph_tool_dicts(target: Any, _visited: set[int] | None = None) -> list[dict
             if isinstance(tbn, dict) and tbn not in dicts:
                 dicts.append(tbn)
             if isinstance(getattr(holder, "nodes", None), dict):
-                for sub_tbn in graph_tool_dicts(holder, seen):
+                for sub_tbn in graph_tool_dicts(holder, seen, _depth + 1):
                     if sub_tbn not in dicts:
                         dicts.append(sub_tbn)
     return dicts
@@ -317,7 +147,20 @@ def discover_tools(target: Any, mod: Any = None) -> list[Any]:
         for attr in ("tools", "toolkit", "available_tools", "agent_tools"):
             value = getattr(owner, attr, None)
             if isinstance(value, (list, tuple, set)) and len(value) > 0:
-                return _dedupe(list(value))
+                ordered = (
+                    sorted(
+                        value,
+                        key=lambda t: (
+                            tool_name(t),
+                            str(getattr(t, "__module__", "")),
+                            str(getattr(t, "__qualname__", "")),
+                            str(getattr(t, "description", "")),
+                        ),
+                    )
+                    if isinstance(value, set)
+                    else list(value)
+                )
+                return _dedupe(ordered)
 
     graph_tools: list[Any] = []
     for tbn in graph_tool_dicts(target):
@@ -349,7 +192,7 @@ def discover_tools(target: Any, mod: Any = None) -> list[Any]:
             if callable(getter):
                 try:
                     value = getter()
-                except Exception as exc:
+                except Exception as exc:  # noqa: BLE001 - arbitrary user getter
                     logger.warning("%s() raised %r while discovering tools", method, exc)
                     continue
                 if isinstance(value, (list, tuple)) and len(value) > 0:
@@ -357,10 +200,11 @@ def discover_tools(target: Any, mod: Any = None) -> list[Any]:
 
     for source in (mod, target):
         if source is not None and inspect.ismodule(source):
+            base_tool_cls = get_loaded_base_tool_cls()
             found = [
                 obj
                 for _, obj in inspect.getmembers(source)
-                if isinstance(obj, BaseTool) or (callable(obj) and hasattr(obj, TIER_ATTR))
+                if isinstance(obj, base_tool_cls) or (callable(obj) and hasattr(obj, TIER_ATTR))
             ]
             if found:
                 return _dedupe(found)

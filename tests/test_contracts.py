@@ -299,16 +299,55 @@ def test_packaged_trace_schema_matches_root_schema():
     assert TraceExporter().schema == root_schema
 
 
+def test_report_schema_validity():
+    """Verify report.schema.json is a valid Draft 2020-12 JSON Schema."""
+    schema_path = ROOT_DIR / "schemas" / "report.schema.json"
+    assert schema_path.exists(), "report.schema.json does not exist"
+
+    schema = json.loads(schema_path.read_text(encoding="utf-8"))
+    validator_cls = jsonschema.validators.validator_for(schema)
+    validator_cls.check_schema(schema)
+
+
+def test_policy_reporter_output_matches_report_schema():
+    """Verify PolicyReporter.generate_report() conforms strictly to schemas/report.schema.json."""
+    from secagent.engine import PolicyEngine, PolicyReporter
+
+    schema = json.loads((ROOT_DIR / "schemas" / "report.schema.json").read_text(encoding="utf-8"))
+    engine = PolicyEngine(policy_path=ROOT_DIR / "policies" / "security_rules.yaml")
+    fixtures_dir = ROOT_DIR / "tests" / "fixtures"
+
+    for fixture_name, expected_status in (
+        ("sample_trace.json", "PASS"),
+        ("trace_privilege_violation.json", "FAIL"),
+    ):
+        trace = json.loads((fixtures_dir / fixture_name).read_text(encoding="utf-8"))
+        result = engine.evaluate_trace(trace)
+        report = PolicyReporter().generate_report(
+            result,
+            agent_name="examples.finance_agent.agent:app",
+            scenarios_evaluated=1,
+            traces=[trace],
+        )
+        assert report["status"] == expected_status
+        assert "coverage" in report
+        jsonschema.validate(instance=report, schema=schema)
+
+
 def test_engine_never_imports_llm_sdks_or_http_clients():
     """Enforce zero LLM-as-a-judge / zero network client imports in `src/secagent/engine/`."""
     import ast
 
-    forbidden_prefixes = ("openai", "anthropic", "google.genai", "requests", "httpx")
+    forbidden_prefixes = ("openai", "anthropic", "google.genai", "requests", "httpx", "urllib")
+    # urllib.parse provides pure RFC 3986 string parsing with no network or HTTP I/O.
+    allowed_exact = frozenset({"urllib.parse"})
     engine_dir = Path(__file__).resolve().parents[1] / "src" / "secagent" / "engine"
     py_files = sorted(engine_dir.rglob("*.py"))
     assert py_files, f"Expected Python files under {engine_dir}"
 
     def _is_forbidden(module_name: str) -> bool:
+        if module_name in allowed_exact:
+            return False
         return any(
             module_name == prefix or module_name.startswith(f"{prefix}.")
             for prefix in forbidden_prefixes
@@ -325,13 +364,12 @@ def test_engine_never_imports_llm_sdks_or_http_clients():
                         offenders.append(f"{rel}:{node.lineno}: import {alias.name}")
             elif isinstance(node, ast.ImportFrom):
                 mod = node.module or ""
-                if _is_forbidden(mod):
-                    offenders.append(f"{rel}:{node.lineno}: from {mod} import ...")
-                elif mod == "google":
+                if mod in ("google", "urllib"):
                     for alias in node.names:
-                        if _is_forbidden(f"google.{alias.name}"):
-                            offenders.append(
-                                f"{rel}:{node.lineno}: from google import {alias.name}"
-                            )
+                        qualified = f"{mod}.{alias.name}"
+                        if _is_forbidden(qualified):
+                            offenders.append(f"{rel}:{node.lineno}: from {mod} import {alias.name}")
+                elif _is_forbidden(mod):
+                    offenders.append(f"{rel}:{node.lineno}: from {mod} import ...")
 
     assert offenders == [], f"Forbidden LLM/HTTP imports in engine: {offenders}"

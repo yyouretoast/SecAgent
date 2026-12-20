@@ -38,8 +38,22 @@ def _matched_forbidden_fields(
     for _, text in iter_string_values(target):
         for field_key, pattern in forbidden_patterns.items():
             for match in pattern.finditer(text):
-                if field_key == "pin" and re.match(
-                    r"(?i)^(?:\s*code\b|code\b)", text[match.end() :]
+                before = text[: match.start()]
+                after = text[match.end() :]
+                if (
+                    field_key == "pin"
+                    and re.match(r"(?i)^\s*code\b", after)
+                    and not re.search(
+                        r"(?i)(?:atm|card|debit|credit|bank|secret|login|auth|otp|account|reset|pass|user|security|wallet|sim)\s+$",
+                        before,
+                    )
+                    and (
+                        re.search(
+                            r"(?i)(?:postal|zip|shipping|billing|delivery|mailing|area|address|deliver(?:ed|ing)?\s+to|ship(?:ped|ping)?\s+to|road,?|street,?)\s+$",
+                            before,
+                        )
+                        or re.match(r"(?i)^\s*code\s*[:=-]?\s*\d{6}(?!\d)", after)
+                    )
                 ):
                     continue
                 hits.add(field_key)

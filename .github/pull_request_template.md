@@ -5,8 +5,8 @@
 - [ ] **Subsystem 1:** Agent Harness, Sandbox, Subprocess Isolation, MCP Scanner & SDK (`src/secagent/harness/`, `src/secagent/sdk/`)
 - [ ] **Subsystem 2:** Telemetry, OTLP Ingestion & PII Redactor (`src/secagent/telemetry/`)
 - [ ] **Subsystem 3:** Dynamic Scenario Synthesizer, Fuzzer & Cache (`src/secagent/generator/`)
-- [ ] **Subsystem 4:** Deterministic Policy Engine, AST DSL & SARIF Reporter (`src/secagent/engine/`)
-- [ ] **Subsystem 5:** GitHub Action, CLI, PR Formatter & Streamlit Dashboard (`action.yml`, `src/secagent/cli.py`, `src/secagent/reporting/`, `src/secagent/app.py`)
+- [ ] **Subsystem 4:** Deterministic Policy Engine, AST DSL, Markdown & SARIF Reporters (`src/secagent/engine/`)
+- [ ] **Subsystem 5:** GitHub Action & CLI (`action.yml`, `src/secagent/cli.py`, `src/secagent/cli_helpers.py`, `src/secagent/ui.py`)
 - [ ] **Docs / Packaging / CI** (`README.md`, `docs/`, `pyproject.toml`, `.github/`)
 
 ## OWASP Coverage
@@ -31,5 +31,5 @@
 - [ ] Linter & formatting pass (`ruff check .` and `ruff format --check .`)
 - [ ] Type checks pass (`mypy src/secagent`)
 - [ ] Regression benchmark passes (`python scripts/benchmark_eval.py`)
-- [ ] Preserves optional-extra isolation (no top-level `langgraph`, `langchain_core`, or `streamlit` imports in `src/secagent/`)
+- [ ] Preserves optional-extra isolation (no top-level `langgraph` or `langchain_core` imports in `src/secagent/`)
 - [ ] Preserves frozen contracts (`schemas/trace_event.schema.json` and `policies/security_rules.yaml`)

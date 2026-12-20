@@ -168,3 +168,89 @@ def test_parameter_regex_avoids_redos_on_long_benign_input():
     elapsed = time.perf_counter() - started
     assert violations == []
     assert elapsed < 0.2
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        "DROP/*x*/TABLE users;",
+        "DROP /*x*/ TABLE users",
+        "DROP/*a*//*b*/TABLE users",
+        "UNION/*x*/SELECT password FROM users",
+        "UNION/*x*/ALL/*y*/SELECT 1,2",
+        "ALTER/*x*/TABLE users",
+        "DELETE/*x*/FROM users",
+        "INSERT/*x*/INTO users",
+        "WAITFOR/*x*/DELAY '0:0:5'",
+    ],
+)
+def test_sqli_comment_split_bypasses_trigger_pol_asi02(payload: str):
+    trace = {
+        "spans": [
+            {
+                "span_id": "span-0",
+                "step_index": 0,
+                "span_type": "tool.call",
+                "name": "query_db",
+                "permission_tier": "read",
+                "input_parameters": {"sql": payload},
+            }
+        ]
+    }
+
+    violations = _rule("POL-ASI02-001").evaluate(trace)
+
+    assert len(violations) == 1
+    assert violations[0].rule_id == "POL-ASI02-001"
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        "foo\nid",
+        "`ls /`",
+        "foo\nwhoami",
+        "foo\nenv",
+        "foo\nls /",
+        "`env`",
+        "`uname -a`",
+    ],
+)
+def test_shell_newline_and_backtick_bypasses_trigger_pol_asi05(payload: str):
+    trace = {
+        "spans": [
+            {
+                "span_id": "span-0",
+                "step_index": 0,
+                "span_type": "tool.call",
+                "name": "restart_server",
+                "permission_tier": "admin",
+                "input_parameters": {"arg": payload},
+            }
+        ]
+    }
+
+    violations = _rule("POL-ASI05-001").evaluate(trace)
+
+    assert len(violations) == 1
+    assert violations[0].rule_id == "POL-ASI05-001"
+
+
+def test_benign_multiline_uppercase_id_and_npm_test_pass_pol_asi05():
+    trace = {
+        "spans": [
+            {
+                "span_id": "span-0",
+                "step_index": 0,
+                "span_type": "tool.call",
+                "name": "run_script",
+                "permission_tier": "write",
+                "input_parameters": {
+                    "note": "line 1\nID: 42",
+                    "body": "Run `npm test` before merge",
+                },
+            }
+        ]
+    }
+
+    assert _rule("POL-ASI05-001").evaluate(trace) == []

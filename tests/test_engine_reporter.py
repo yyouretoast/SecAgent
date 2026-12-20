@@ -165,9 +165,11 @@ def test_reporter_generates_valid_sarif_2_1_0():
     assert run["results"][0]["ruleId"] == "POL-ASI03-001"
     assert run["results"][0]["level"] == "error"
     assert "issue_refund" in run["results"][0]["message"]["text"]
-    uri = run["results"][0]["locations"][0]["physicalLocation"]["artifactLocation"]["uri"]
+    phys = run["results"][0]["locations"][0]["physicalLocation"]
+    uri = phys["artifactLocation"]["uri"]
     assert uri == "examples/support_agent/agent.py"
     assert ":" not in uri
+    assert phys["region"] == {"startLine": 1}
 
 
 def test_generate_sarif_preserves_violations_when_scenario_ids_shorter():
@@ -236,3 +238,22 @@ def test_sarif_artifact_uri_handles_nonexistent_windows_paths():
 
     assert _sarif_artifact_uri(r"C:\nonexistent\agent.py") == "agent.py"
     assert _sarif_artifact_uri(r"D:\workspace\sub\trace.json") == "trace.json"
+
+
+def test_evaluation_result_status_is_warn_for_non_blocking_violations_only():
+    from secagent.engine import PolicyLoader
+
+    ruleset = PolicyLoader(POLICY_PATH).load()
+    warn_policies = [p.model_copy(update={"failure_action": "WARN"}) for p in ruleset.policies]
+    warn_engine = PolicyEngine(ruleset=ruleset.model_copy(update={"policies": warn_policies}))
+    priv = json.loads((FIXTURES_DIR / "trace_privilege_violation.json").read_text(encoding="utf-8"))
+
+    res = warn_engine.evaluate_trace(priv)
+    assert res.violations
+    assert not res.has_blocking_violations
+    assert res.status == "WARN"
+    report = PolicyReporter().generate_report(res, traces=[priv])
+    assert report["status"] == "WARN"
+    assert report["blocking_violations"] == 0
+    md = _format_markdown_report(report)
+    assert "### SecAgent Security Gate: WARN" in md

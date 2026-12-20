@@ -102,7 +102,16 @@ def test_trace_expression_safe_proxy_does_not_shadow_keys_and_handles_none_chain
 
 
 def test_trace_expression_and_loader_reject_bypassable_redos_patterns(tmp_path: Path):
-    for bad_regex in ("(a|aa)+b", "((a+))+", "(a{1,5})+", r"(a)\1+"):
+    for bad_regex in (
+        "(a|aa)+b",
+        "((a+))+",
+        "(((a+)))+",
+        "((?:a+))+",
+        "(a?)+",
+        "(a+){2,}",
+        "(a{1,5})+",
+        r"(a)\1+",
+    ):
         with pytest.raises(ValueError, match="nested quantifier"):
             compile_trace_expression(f"matches(span.input_parameters, {bad_regex!r})")
 
@@ -125,6 +134,33 @@ policies:
     )
     with pytest.raises(PolicyLoadError, match="invalid regex"):
         PolicyLoader(policy_file).load()
+
+
+def test_trace_expression_surfaces_re_error_loudly(monkeypatch: pytest.MonkeyPatch):
+    import re
+
+    from secagent.engine.rules import trace_expression as te
+
+    class _BoomPattern:
+        def search(self, _text: str) -> None:
+            raise re.error("synthetic regex engine failure")
+
+    monkeypatch.setattr(te, "_compile_regex", lambda _pattern: _BoomPattern())
+    rule = te.TraceExpressionRule(
+        PolicyDefinition(
+            id="POL-DSL-RE-ERR",
+            name="Regex error propagation",
+            owasp_category="ASI02",
+            severity="HIGH",
+            rule_type="trace_expression",
+            condition={"expression": "matches(span.input_parameters, 'abc')"},
+            failure_action="BLOCK_PR",
+        )
+    )
+    with pytest.raises(re.error, match="synthetic regex engine failure"):
+        rule.evaluate(
+            {"spans": [{"span_id": "s0", "step_index": 0, "input_parameters": {"q": "abc"}}]}
+        )
 
 
 def test_mcp_scanner_detects_cross_server_shadowing_and_schema_extensions():

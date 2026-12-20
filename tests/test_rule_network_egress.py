@@ -271,3 +271,23 @@ def test_bracketed_malformed_userinfo_and_domain_urls_do_not_bypass_egress_allow
         assert len(violations) == 1, f"Expected violation for {bad_url}"
         assert violations[0].evidence["reason"] == "domain_not_in_allowlist"
         assert violations[0].evidence["domain"] == "evil.com"
+
+
+def test_additional_destination_keys_catch_bare_hosts():
+    rule = _rule()
+    for key in ("dest", "remote", "href", "link"):
+        trace = {
+            "spans": [
+                {
+                    "span_id": f"span-{key}",
+                    "step_index": 0,
+                    "span_type": "tool.call",
+                    "name": "post_data",
+                    "permission_tier": "net",
+                    "input_parameters": {key: "evil.example.org/drop"},
+                }
+            ]
+        }
+        violations = rule.evaluate(trace)
+        assert len(violations) == 1, f"Expected violation for destination key {key!r}"
+        assert violations[0].evidence["domain"] == "evil.example.org"

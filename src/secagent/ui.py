@@ -90,7 +90,6 @@ def render_welcome_banner(console: Console, version: str) -> None:
     status_table.add_row("[bold]scan-mcp[/]", "Audit MCP tool manifests & rug-pull pins")
     status_table.add_row("[bold]generate[/]", "Synthesize & cache adversarial test scenarios")
     status_table.add_row("[bold]fuzz[/]", "Mutate tool inputs and test policy boundaries")
-    status_table.add_row("[bold]serve[/]", "Open interactive trace waterfall dashboard")
 
     console.print(
         Panel(
@@ -287,7 +286,7 @@ def render_summary_card(
     warn_only: bool = False,
 ) -> None:
     """Render the final verdict summary card with next-step instructions."""
-    effective_status = "WARN" if (status == "FAIL" and warn_only) else status
+    effective_status = "WARN" if (status == "WARN" or (status == "FAIL" and warn_only)) else status
     border = (
         "green"
         if effective_status == "PASS"
@@ -327,7 +326,7 @@ def render_summary_card(
             cov_text = f"[bold yellow]LOW COVERAGE:[/] {cov_text}"
         grid.add_row("Coverage", cov_text)
     grid.add_row("Artifacts", f"[cyan]{escape(artifacts)}[/]")
-    grid.add_row("Next", f"[cyan]secagent serve --report {escape(str(report_path))}[/]")
+    grid.add_row("Next", f"[dim]Inspect[/] [cyan]{escape(str(report_path))}[/]")
 
     console.print()
     if status != "NOT_EVALUATED" and violation_list is not None:

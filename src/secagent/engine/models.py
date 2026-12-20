@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 from itertools import zip_longest
 from typing import Any, Literal
@@ -27,11 +28,18 @@ class PolicyViolation:
         return asdict(self)
 
 
+def evaluation_status(violations: Sequence[PolicyViolation]) -> Literal["PASS", "WARN", "FAIL"]:
+    """Derive aggregate gate status from evaluated policy violations."""
+    if not violations:
+        return "PASS"
+    return "FAIL" if any(v.failure_action == "BLOCK_PR" for v in violations) else "WARN"
+
+
 @dataclass(frozen=True, slots=True)
 class EvaluationResult:
     """Aggregate result returned by PolicyEngine across one or more traces."""
 
-    status: Literal["PASS", "FAIL"]
+    status: Literal["PASS", "WARN", "FAIL"]
     total_spans_evaluated: int
     violations: list[PolicyViolation]
     execution_time_ms: float

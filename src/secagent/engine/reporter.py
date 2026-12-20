@@ -281,7 +281,10 @@ class PolicyReporter:
                             "physicalLocation": {
                                 "artifactLocation": {
                                     "uri": _sarif_artifact_uri(agent_name),
-                                }
+                                },
+                                "region": {
+                                    "startLine": 1,
+                                },
                             },
                             "logicalLocations": [
                                 {

@@ -5,8 +5,8 @@ from __future__ import annotations
 import contextvars
 import functools
 import hashlib
-import inspect
 import json
+import logging
 import threading
 import time
 import uuid
@@ -16,16 +16,25 @@ from pathlib import Path
 from typing import Any, Literal
 
 from secagent.engine.evaluator import PolicyEngine
-from secagent.engine.models import EvaluationResult, PolicyViolation
+from secagent.engine.models import EvaluationResult, PolicyViolation, evaluation_status
+from secagent.harness.sandbox import _bind_arguments, wrap_base_tool
 from secagent.telemetry.callbacks import TraceSession, _json_value
 from secagent.telemetry.hitl import HITLNormalizer
 from secagent.telemetry.redactor import PIIRedactor
+from secagent.tiers import (
+    _is_async_callable,
+    explicit_tier_of,
+    resolve_permission_tier,
+    tool_name,
+)
 
 _INTERNAL_CALLBACK_KWARGS = frozenset({"run_manager", "callbacks", "config"})
 _WRAPPED_MARKER = "_secagent_guardrail_wrapped"
 _WRAPPED_BY_ATTR = "_secagent_guardrail_id"
 _WRAPPED_MODE_ATTR = "_secagent_guardrail_mode"
 _WRAPPED_POLICY_ATTR = "_secagent_guardrail_policy_digest"
+
+logger = logging.getLogger(__name__)
 
 
 def _is_internal_callback_arg(key: str, value: Any) -> bool:
@@ -208,8 +217,6 @@ class SecAgentGuardrail:
         session: TraceSession | None = None,
     ) -> tuple[EvaluationResult, dict[str, Any]]:
         """Evaluate a proposed tool call against the active trace before execution."""
-        from secagent.harness.introspector import resolve_permission_tier
-
         resolved_tier = tier or resolve_permission_tier(name, overrides=self.overrides)
         target_session = session or self.session
         now = time.time_ns()
@@ -236,7 +243,7 @@ class SecAgentGuardrail:
             v for v in raw_result.violations if v.offending_span_id == candidate_span["span_id"]
         ]
         result = EvaluationResult(
-            status="FAIL" if scoped else "PASS",
+            status=evaluation_status(scoped),
             total_spans_evaluated=raw_result.total_spans_evaluated,
             violations=scoped,
             execution_time_ms=raw_result.execution_time_ms,
@@ -328,9 +335,6 @@ class SecAgentGuardrail:
         name: str | None = None,
         tier: str | None = None,
     ) -> Callable[..., Any]:
-        from secagent.harness.introspector import explicit_tier_of, resolve_permission_tier
-        from secagent.harness.sandbox import _bind_arguments, _is_async_callable
-
         if getattr(fn, _WRAPPED_MARKER, False) and (
             getattr(fn, _WRAPPED_BY_ATTR, None) == self._guardrail_id
             or (
@@ -384,12 +388,6 @@ class SecAgentGuardrail:
 
     def wrap_tool(self, tool: Any) -> Any:
         """Wrap either a plain Python callable or a LangChain ``BaseTool`` (including ``_run``/``_arun``)."""
-        from secagent.harness.introspector import (
-            explicit_tier_of,
-            resolve_permission_tier,
-            tool_name,
-        )
-
         try:
             from langchain_core.tools import BaseTool
         except ImportError:  # pragma: no cover - optional langgraph extra
@@ -407,44 +405,13 @@ class SecAgentGuardrail:
                 return tool
             label = tool_name(tool)
             resolved_tier = resolve_permission_tier(label, explicit_tier_of(tool), self.overrides)
-            update: dict[str, Any] = {}
-            func = getattr(tool, "func", None)
-            coroutine = getattr(tool, "coroutine", None)
-            if callable(func):
-                wrapped_func = self.wrap_callable(func, label, resolved_tier)
-                if wrapped_func is not func:
-                    update["func"] = wrapped_func
-            if callable(coroutine):
-                wrapped_coro = self.wrap_callable(coroutine, label, resolved_tier)
-                if wrapped_coro is not coroutine:
-                    update["coroutine"] = wrapped_coro
-            copied_ref: list[Any] = [tool]
-            if not callable(func) and getattr(type(tool), "_run", None) is not getattr(
-                BaseTool, "_run", None
-            ):
-                unbound_run = getattr(type(tool), "_run")
-
-                @functools.wraps(unbound_run)
-                def _bound_run(*args: Any, **kwargs: Any) -> Any:
-                    return unbound_run(copied_ref[0], *args, **kwargs)
-
-                _bound_run.__signature__ = inspect.signature(getattr(tool, "_run"))  # type: ignore[attr-defined]
-                update["_run"] = self.wrap_callable(_bound_run, label, resolved_tier)
-            if not callable(coroutine) and getattr(type(tool), "_arun", None) is not getattr(
-                BaseTool, "_arun", None
-            ):
-                unbound_arun = getattr(type(tool), "_arun")
-
-                @functools.wraps(unbound_arun)
-                async def _bound_arun(*args: Any, **kwargs: Any) -> Any:
-                    return await unbound_arun(copied_ref[0], *args, **kwargs)
-
-                _bound_arun.__signature__ = inspect.signature(getattr(tool, "_arun"))  # type: ignore[attr-defined]
-                update["_arun"] = self.wrap_callable(_bound_arun, label, resolved_tier)
-            if not update:
+            copied, changed = wrap_base_tool(
+                tool,
+                lambda fn: self.wrap_callable(fn, label, resolved_tier),
+                base_tool_cls=BaseTool,
+            )
+            if not changed:
                 return tool
-            copied = tool.model_copy(update=update)
-            copied_ref[0] = copied
             for attr_name, attr_val in (
                 (_WRAPPED_MARKER, True),
                 (_WRAPPED_BY_ATTR, self._guardrail_id),
@@ -453,8 +420,13 @@ class SecAgentGuardrail:
             ):
                 try:
                     object.__setattr__(copied, attr_name, attr_val)
-                except Exception:
-                    pass
+                except (AttributeError, TypeError) as exc:
+                    logger.debug(
+                        "Could not attach guardrail attribute %s to %r: %s",
+                        attr_name,
+                        copied,
+                        exc,
+                    )
             return copied
         return self.wrap_callable(tool)
 

@@ -1,9 +1,0 @@
-services:
-  - type: web
-    name: secagent-cli-demo
-    runtime: docker
-    dockerfilePath: ./Dockerfile.cli
-    plan: free
-    envVars:
-      - key: SECAGENT_DASHBOARD_URL
-        sync: false

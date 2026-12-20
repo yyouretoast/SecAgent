@@ -4,7 +4,7 @@
 | :--- | :--- |
 | **Program** | DEPI Agentic AI Track Capstone (~2-month delivery / 9 active weeks, `2026-10-05` – `2026-12-08`, repo init `2026-09-22`, 5 engineers) |
 | **Status** | **Delivered & Verified (`v0.1.3`)** |
-| **Stack** | Python 3.11+, Pydantic v2, OpenTelemetry SDK, Typer, Rich, optional LangGraph & Streamlit |
+| **Stack** | Python 3.11+, Pydantic v2, OpenTelemetry SDK, Typer, Rich, optional LangGraph |
 | **Related Docs** | [RFC-001](RFC-001-architecture.md) · [User Stories](USER_STORIES.md) · [Playbook](PLAYBOOK.md) · [README](../README.md) |
 
 ---
@@ -18,9 +18,9 @@
 | Producer | Frozen Contract | Consumer(s) |
 | :--- | :--- | :--- |
 | Subsystem 1 (`harness/`, `sdk/`) | `ToolInfo` / `ToolMetadata` + `HarnessResult` | Subsystem 2 (`telemetry/`), Subsystem 3 (`generator/`), CLI |
-| Subsystem 2 (`telemetry/`) | [`schemas/trace_event.schema.json`](../schemas/trace_event.schema.json) (Draft 2020-12) | Subsystem 4 (`engine/`), Dashboard ([`app.py`](../src/secagent/app.py)) |
+| Subsystem 2 (`telemetry/`) | [`schemas/trace_event.schema.json`](../schemas/trace_event.schema.json) (Draft 2020-12) | Subsystem 4 (`engine/`) |
 | Subsystem 4 (`engine/loader.py`) | [`policies/security_rules.yaml`](../policies/security_rules.yaml) | `PolicyEngine`, `SecAgentGuardrail`, `ScenarioGenerator`, CLI |
-| Subsystem 4 (`engine/reporter.py`) | `report.json` + SARIF 2.1.0 | [`markdown.py`](../src/secagent/reporting/markdown.py), [`action.yml`](../action.yml), [`app.py`](../src/secagent/app.py) |
+| Subsystem 4 (`engine/reporter.py`) | [`schemas/report.schema.json`](../schemas/report.schema.json) (`report.json`) + SARIF 2.1.0 | [`markdown.py`](../src/secagent/engine/markdown.py), [`action.yml`](../action.yml) |
 
 ---
 
@@ -56,15 +56,14 @@ src/secagent/
 ├── engine/
 │   ├── loader.py           # Strict Pydantic PolicyLoader for security_rules.yaml
 │   ├── evaluator.py        # PolicyEngine + tool_tier_overrides resolution
+│   ├── markdown.py         # GitHub PR sticky Markdown triage formatter
 │   ├── reporter.py         # PolicyReporter (JSON summary + deterministic SARIF 2.1.0)
 │   └── rules/              # 9 trace rule evaluators (10 YAML rules + AST DSL) + ASI04 scan
-├── reporting/
-│   └── markdown.py         # GitHub PR sticky Markdown triage formatter
-├── dashboard/              # Modular Streamlit data, chart specs & hosted demo helpers
-├── cli.py                  # Typer CLI (scan, test, scan-mcp, generate, fuzz, serve)
-├── ui.py                   # Rich terminal header, violation cards & OWASP scorecard
-└── app.py                  # Streamlit waterfall & --baseline diff dashboard
-# Plus repo-root schemas/trace_event.schema.json (wheel force-include)
+├── tiers.py                # Zero-dependency leaf privilege-tier classifier
+├── cli.py                  # Typer CLI (scan, test, scan-mcp, generate, fuzz)
+├── cli_helpers.py          # Execution, reporting, error-report & MCP helpers
+└── ui.py                   # Rich terminal header, violation cards & OWASP scorecard
+# Plus repo-root schemas/trace_event.schema.json (wheel force-include) and schemas/report.schema.json
 ```
 
 ---
@@ -92,10 +91,9 @@ src/secagent/
 - Evaluate traces deterministically across 9 YAML rule types (7 trace-observable OWASP categories + `trace_expression` AST DSL) plus static `ASI04` tool & MCP manifest scanning.
 - Export structured JSON reports (`blocking_violations`, coverage/utility metrics) and SARIF 2.1.0 documents with GitHub Code Scanning `security-severity` scores and `tags`.
 
-### 3.5 CLI, GitHub Action & Dashboard (`cli.py`, `reporting/`, `ui.py`, `app.py`, `action.yml`)
-- Orchestrate `scan` (dynamic, isolated, or `--trace`), `scan-mcp`, `generate`, `fuzz --execute`, and `serve --baseline`.
-- Gate pull requests via [`action.yml`](../action.yml): exit `1` on `BLOCK_PR` violations, upsert sticky PR triage comments (`comment.md`), write `$GITHUB_STEP_SUMMARY`, and emit SARIF for GitHub Code Scanning.
-- Render trace waterfalls, OWASP charts, and `--baseline` regression diffs locally in Streamlit (`127.0.0.1`).
+### 3.5 CLI & GitHub Action (`cli.py`, `cli_helpers.py`, `ui.py`, `action.yml`)
+- Orchestrate `scan` (dynamic, isolated, or `--trace`), `scan-mcp`, `generate`, and `fuzz --execute`.
+- Gate pull requests via [`action.yml`](../action.yml): exit `1` on `BLOCK_PR` violations, upsert sticky PR comments (`comment.md`), write `$GITHUB_STEP_SUMMARY`, and emit SARIF for GitHub Code Scanning.
 
 ---
 
@@ -105,9 +103,9 @@ src/secagent/
 | :--- | :--- | :---: | :--- |
 | **Repo Init (`2026-09-22`) & Weeks 1–3 (`Oct 5–25`)** | Core scaffolding, CLI, Action (`US-5.2`) & telemetry contracts | ✅ Complete | Isolated unit suites + composite `action.yml` & Draft 2020-12 schema |
 | **Weeks 4–6 (`Oct 26–Nov 15`)** | Harness, sandbox virtualization, generator & fuzzer integration | ✅ Complete | Candidate runs emit redacted traces & cached attack suites |
-| **Week 7 (`Nov 16–22`)** | Policy Engine (`US-4.2`–`US-4.8`), CLI wiring & Streamlit dashboard | ✅ Complete | Full OWASP rule evaluation exits `1` on violating fixtures; `secagent serve` green |
+| **Week 7 (`Nov 16–22`)** | Policy Engine (`US-4.2`–`US-4.8`) & CLI wiring | ✅ Complete | Full OWASP rule evaluation exits `1` on violating fixtures |
 | **Week 8 (`Nov 23–29`)** | OTLP ingestion, MCP scanner, AST DSL, `--isolate` & `SecAgentGuardrail` | ✅ Complete | Framework-agnostic OTLP/MCP lanes, runtime SDK & core wheel packaging |
-| **Week 9 (`Nov 30–Dec 9`)** | Security hardening (`v0.1.2`), hosted demo, real OTLP schemas & SARIF parity | ✅ Complete | `568` tests, `ruff`, `mypy`, core wheel, `16` live DeepSeek OTLP traces (`FreightIQ` + live regressions) & live PR `#62` verified |
+| **Week 9 (`Nov 30–Dec 9`)** | Security hardening (`v0.1.2`), hosted demo, real OTLP schemas & SARIF parity | ✅ Complete | `592` tests, `ruff`, `mypy`, core wheel, `16` live DeepSeek OTLP traces (`FreightIQ` + live regressions) & live PR `#62` verified |
 
 ---
 
@@ -115,7 +113,7 @@ src/secagent/
 
 | Target | Command |
 | :--- | :--- |
-| Full test suite (`569` tests) | `uv run pytest tests/ -v` |
+| Full test suite (`592` tests) | `uv run pytest tests/ -v` |
 | Lint, format & static types | `uv run ruff check . && uv run ruff format --check . && uv run mypy src/secagent` |
 | Deterministic rule & OTLP fixture suites | `uv run python scripts/benchmark_eval.py` and `uv run python scripts/benchmark_eval.py --corpus` |
 | Core-only wheel smoke test | `uv build --wheel` (verified in CI `Core Wheel Packaging (No LangGraph)`) |

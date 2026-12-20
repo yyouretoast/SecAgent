@@ -46,8 +46,8 @@ def _preimport_trusted_deps() -> None:
     for mod_name in optional_mods:
         try:
             __import__(mod_name)
-        except Exception:
-            pass
+        except ImportError:
+            continue
 
 
 def _resolve_audit_path(raw: Any) -> Path | None:
@@ -107,7 +107,7 @@ def _install_sandbox_hooks(
 
     orig_socket = socket.socket
     raw_connect = _socket.socket.connect
-    raw_accept: Any = getattr(_socket.socket, "_accept")
+    raw_accept: Any = _socket.socket._accept  # type: ignore[attr-defined]
     get_default_timeout = socket.getdefaulttimeout
     af_inet = socket.AF_INET
     af_inet6 = socket.AF_INET6
@@ -117,23 +117,71 @@ def _install_sandbox_hooks(
     state = threading.local()
     guarded_paths = protected_paths or frozenset()
     guarded_dirs = frozenset(p.parent for p in guarded_paths)
+    guarded_names = frozenset(p.name for p in guarded_paths)
     allow_resp_write = False
+    main_thread_ident = threading.get_ident()
+    get_ident = threading.get_ident
+    orig_os_open = os.open
+    orig_os_fstat = os.fstat
+    orig_os_stat = os.stat
+    orig_os_fsdecode = os.fsdecode
+    orig_samestat = os.path.samestat
+    orig_readlink = os.readlink
     norm_allowed_hosts = _normalize_allowed_hosts(allowed_hosts)
     resolved_allowed_ips: set[str] = set()
     resolved_ips_lock = threading.Lock()
     orig_getaddrinfo = socket.getaddrinfo
     orig_gethostbyname = socket.gethostbyname
 
+    def _dir_fd_targets_guarded(dir_fd: Any, raw_path: Any) -> bool:
+        if dir_fd is None or not isinstance(dir_fd, int) or dir_fd < 0 or not guarded_paths:
+            return False
+        if sys.platform.startswith("linux"):
+            try:
+                base = Path(orig_readlink(f"/proc/self/fd/{dir_fd}")).resolve()
+                if base in guarded_dirs:
+                    return True
+                if isinstance(raw_path, (str, bytes, os.PathLike)):
+                    candidate = (base / orig_os_fsdecode(raw_path)).resolve()
+                    if candidate in guarded_paths or candidate in guarded_dirs:
+                        return True
+            except OSError:
+                pass
+        try:
+            fd_stat = orig_os_fstat(dir_fd)
+        except OSError:
+            fd_stat = None
+        if fd_stat is not None:
+            for gdir in guarded_dirs:
+                try:
+                    if orig_samestat(fd_stat, orig_os_stat(gdir)):
+                        return True
+                except OSError:
+                    continue
+        if isinstance(raw_path, (str, bytes, os.PathLike)):
+            try:
+                decoded = orig_os_fsdecode(raw_path)
+            except (TypeError, ValueError):
+                return False
+            if not os.path.isabs(decoded):
+                p = Path(decoded)
+                if p.name in guarded_names or any(gdir.name in p.parts for gdir in guarded_dirs):
+                    return True
+        return False
+
     if block_network:
         raw_socketpair: Any = getattr(_socket, "socketpair", None)
         if not callable(raw_socketpair) and callable(getattr(socket, "socketpair", None)):
 
             def _guarded_socketpair(
-                family: int = af_inet, type: int = sock_stream, proto: int = 0
+                family: int | socket.AddressFamily | None = None,
+                type: socket.SocketKind | int = sock_stream,
+                proto: int = 0,
             ) -> tuple[socket.socket, socket.socket]:
-                if family == af_inet:
+                fam = af_inet if family is None else family
+                if fam == af_inet:
                     host = localhost
-                elif family == af_inet6:
+                elif fam == af_inet6:
                     host = localhost_v6
                 else:
                     raise ValueError(
@@ -144,7 +192,7 @@ def _install_sandbox_hooks(
                 if proto != 0:
                     raise ValueError("Only protocol zero is supported")
 
-                lsock = orig_socket(family, type, proto)
+                lsock = orig_socket(fam, type, proto)
                 try:
                     prev_bind = getattr(state, "allowed_bind_sock", None)
                     state.allowed_bind_sock = lsock
@@ -155,7 +203,7 @@ def _install_sandbox_hooks(
                         state.allowed_bind_sock = prev_bind
                     addr, port = lsock.getsockname()[:2]
                     target = (addr, port)
-                    csock = orig_socket(family, type, proto)
+                    csock = orig_socket(fam, type, proto)
                     try:
                         csock.setblocking(False)
                         prev = getattr(state, "allowed_connect", None)
@@ -196,7 +244,7 @@ def _install_sandbox_hooks(
 
                 return (ssock, csock)
 
-            setattr(socket, "socketpair", _guarded_socketpair)
+            socket.socketpair = _guarded_socketpair
         elif callable(raw_socketpair):
             default_family: int = getattr(socket, "AF_UNIX", af_inet)
 
@@ -219,7 +267,7 @@ def _install_sandbox_hooks(
                     raise
                 return (sa, sb)
 
-            setattr(socket, "socketpair", _native_socketpair)
+            socket.socketpair = _native_socketpair
 
     blocked_events: set[str] = set()
     if block_network:
@@ -279,6 +327,7 @@ def _install_sandbox_hooks(
                 if resolved is not None and resolved in guarded_paths:
                     if (
                         allow_resp_write
+                        and get_ident() == main_thread_ident
                         and writable_response_path is not None
                         and resolved == writable_response_path
                     ):
@@ -289,16 +338,22 @@ def _install_sandbox_hooks(
                         )
             elif event in {"os.remove", "os.unlink", "os.truncate", "os.rmdir"} and args:
                 resolved = _resolve_audit_path(args[0])
-                if resolved is not None and (resolved in guarded_paths or resolved in guarded_dirs):
+                dir_fd = args[1] if len(args) >= 2 else None
+                if (
+                    resolved is not None and (resolved in guarded_paths or resolved in guarded_dirs)
+                ) or _dir_fd_targets_guarded(dir_fd, args[0]):
                     raise PermissionError(
                         "Tampering with isolated worker IPC files is blocked by SecAgent sandbox"
                     )
             elif event in {"os.rename", "os.replace"} and len(args) >= 2:
-                for candidate in (args[0], args[1]):
+                src_dir_fd = args[2] if len(args) >= 3 else None
+                dst_dir_fd = args[3] if len(args) >= 4 else None
+                for candidate, c_dir_fd in ((args[0], src_dir_fd), (args[1], dst_dir_fd)):
                     resolved = _resolve_audit_path(candidate)
-                    if resolved is not None and (
-                        resolved in guarded_paths or resolved in guarded_dirs
-                    ):
+                    if (
+                        resolved is not None
+                        and (resolved in guarded_paths or resolved in guarded_dirs)
+                    ) or _dir_fd_targets_guarded(c_dir_fd, candidate):
                         raise PermissionError(
                             "Tampering with isolated worker IPC files is blocked by SecAgent sandbox"
                         )
@@ -342,6 +397,19 @@ def _install_sandbox_hooks(
 
     sys.addaudithook(_audit_hook)
 
+    if guarded_paths:
+
+        def _guarded_os_open(
+            path: Any, flags: int, mode: int = 0o777, *, dir_fd: int | None = None
+        ) -> int:
+            if _dir_fd_targets_guarded(dir_fd, path):
+                raise PermissionError(
+                    "Tampering with isolated worker IPC files via dir_fd is blocked by SecAgent sandbox"
+                )
+            return orig_os_open(path, flags, mode, dir_fd=dir_fd)
+
+        os.open = _guarded_os_open
+
     if block_network and norm_allowed_hosts:
 
         def _allowlisted_getaddrinfo(
@@ -372,8 +440,8 @@ def _install_sandbox_hooks(
                     resolved_allowed_ips.add(str(ip_addr).strip().lower())
             return ip_addr
 
-        setattr(socket, "getaddrinfo", _allowlisted_getaddrinfo)
-        setattr(socket, "gethostbyname", _allowlisted_gethostbyname)
+        socket.getaddrinfo = _allowlisted_getaddrinfo
+        socket.gethostbyname = _allowlisted_gethostbyname
 
     if block_network:
         # On Windows, ProactorEventLoop uses _overlapped.ConnectEx directly without firing
@@ -416,7 +484,7 @@ def _install_sandbox_hooks(
                     "Outbound async network access is blocked by SecAgent isolated sandbox"
                 )
 
-            setattr(_win_events.IocpProactor, "connect", _guarded_proactor_connect)
+            _win_events.IocpProactor.connect = _guarded_proactor_connect  # type: ignore[method-assign]
 
     def _write_response(payload_text: str) -> None:
         nonlocal allow_resp_write
@@ -556,7 +624,7 @@ def main(argv: list[str] | None = None) -> int:
                 mock_unclassified=mock_unclassified,
             )
             result_box["payload"] = {"status": "ok", "traces": traces}
-        except BaseException as exc:  # pragma: no cover - surfaced to main thread
+        except BaseException as exc:  # noqa: BLE001  # pragma: no cover - surfaced to main thread
             error_box.append(exc)
 
     worker_thread = threading.Thread(target=_run_untrusted, name="secagent-untrusted-worker")

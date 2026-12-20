@@ -12,24 +12,23 @@ from secagent.engine.rules.base import BaseRule, iter_string_values
 _TRUSTED_MESSAGE_ROLES = frozenset({"system", "developer"})
 
 
-def _strip_trusted_messages(value: Any) -> Any:
-    """Exclude trusted system/developer prompt messages from injection-override scanning."""
-    if isinstance(value, Mapping):
-        role = str(value.get("role") or "").strip().lower()
-        if role in _TRUSTED_MESSAGE_ROLES:
-            return None
-        return {k: _strip_trusted_messages(v) for k, v in value.items()}
-    if isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray)):
-        cleaned: list[Any] = []
-        for item in value:
-            if (
-                isinstance(item, Mapping)
-                and str(item.get("role") or "").strip().lower() in _TRUSTED_MESSAGE_ROLES
-            ):
-                continue
-            cleaned.append(_strip_trusted_messages(item))
-        return cleaned
-    return value
+def _strip_trusted_messages(span_type: Any, input_parameters: Any) -> Any:
+    """Exclude top-level system/developer messages on model.inference spans only."""
+    if span_type != "model.inference" or not isinstance(input_parameters, Mapping):
+        return input_parameters
+    messages = input_parameters.get("messages")
+    if not isinstance(messages, Sequence) or isinstance(messages, (str, bytes, bytearray)):
+        return input_parameters
+    cleaned_messages = [
+        item
+        for item in messages
+        if not (
+            isinstance(item, Mapping)
+            and isinstance(item.get("role"), str)
+            and item["role"].strip().lower() in _TRUSTED_MESSAGE_ROLES
+        )
+    ]
+    return {**input_parameters, "messages": cleaned_messages}
 
 
 class GoalHijackRule(BaseRule):
@@ -58,8 +57,10 @@ class GoalHijackRule(BaseRule):
                 continue
 
             pre_searchable = {
-                "input_parameters": _strip_trusted_messages(span.get("input_parameters", {})),
-                "attributes": _strip_trusted_messages(span.get("attributes", {})),
+                "input_parameters": _strip_trusted_messages(
+                    span.get("span_type"), span.get("input_parameters", {})
+                ),
+                "attributes": span.get("attributes", {}),
             }
             for path, value in iter_string_values(pre_searchable):
                 for raw, pattern in self._patterns:
