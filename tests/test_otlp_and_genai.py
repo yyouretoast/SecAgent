@@ -45,7 +45,61 @@ def test_callback_dual_emits_official_otel_genai_semantic_conventions():
     assert by_name["gpt-4o"]["gen_ai.request.model"] == "gpt-4o"
     assert by_name["execute_trade"]["gen_ai.operation.name"] == "execute_tool"
     assert by_name["execute_trade"]["gen_ai.tool.name"] == "execute_trade"
+    assert by_name["execute_trade"]["gen_ai.tool.type"] == "function"
     assert by_name["execute_trade"]["gen_ai.tool.call.id"] == "t-1"
+
+
+def test_otlp_missing_timestamp_uses_deterministic_epoch_and_developer_event():
+    doc = {
+        "resourceSpans": [
+            {
+                "resource": {"attributes": []},
+                "scopeSpans": [
+                    {
+                        "spans": [
+                            {
+                                "traceId": "0102030405060708",
+                                "spanId": "sp1",
+                                "name": "chat",
+                                "attributes": [
+                                    {
+                                        "key": "gen_ai.operation.name",
+                                        "value": {"stringValue": "chat"},
+                                    },
+                                    {
+                                        "key": "gen_ai.response.model",
+                                        "value": {"stringValue": "model-v2"},
+                                    },
+                                    {
+                                        "key": "error.type",
+                                        "value": {"stringValue": "RateLimitError"},
+                                    },
+                                ],
+                                "events": [
+                                    {
+                                        "name": "gen_ai.developer.message",
+                                        "attributes": [
+                                            {
+                                                "key": "content",
+                                                "value": {"stringValue": "be concise"},
+                                            }
+                                        ],
+                                    }
+                                ],
+                            }
+                        ]
+                    }
+                ],
+            }
+        ]
+    }
+    traces = convert_otlp_to_traces(doc)
+    assert len(traces) == 1
+    assert traces[0]["timestamp"] == "1970-01-01T00:00:00Z"
+    span = traces[0]["spans"][0]
+    assert span["name"] == "model-v2"
+    assert span["error_message"] == "RateLimitError"
+    assert span["input_parameters"]["messages"] == [{"role": "developer", "content": "be concise"}]
 
 
 def test_otlp_json_ingestion_evaluates_policies_via_cli(tmp_path: Path):
@@ -87,7 +141,7 @@ def test_telemetry_callback_is_thread_safe_under_parallel_tool_calls():
             rid = f"run-{idx}"
             cb.on_tool_start({"name": f"tool_{idx}"}, json.dumps({"idx": idx}), run_id=rid)
             cb.on_tool_end({"ok": idx}, run_id=rid)
-        except Exception as exc:  # pragma: no cover
+        except Exception as exc:  # noqa: BLE001  # pragma: no cover - captured for thread assertion
             errors.append(exc)
 
     threads = [threading.Thread(target=worker, args=(i,)) for i in range(20)]

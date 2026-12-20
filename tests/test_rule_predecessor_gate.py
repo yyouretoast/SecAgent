@@ -97,6 +97,7 @@ def test_non_operational_inference_span_does_not_break_lookback():
                 "span_type": "gate.hitl",
                 "name": "approval_gate",
                 "approval_granted": True,
+                "input_parameters": {"operation": "execute_trade"},
             },
             {
                 "span_id": "llm-1",
@@ -154,6 +155,7 @@ def test_single_gate_cannot_be_replayed_across_two_calls_when_lookback_widened()
                 "span_type": "gate.hitl",
                 "name": "approval_gate",
                 "approval_granted": True,
+                "input_parameters": {"operation": "execute_trade"},
             },
             {
                 "span_id": "span-1",
@@ -246,7 +248,9 @@ def test_argument_bound_hitl_rejects_mismatched_operation_and_allows_matching():
             },
         ]
     }
-    assert rule.evaluate(generic_trace) == []
+    generic_violations = rule.evaluate(generic_trace)
+    assert len(generic_violations) == 1
+    assert generic_violations[0].evidence["reason"] == "gate_operation_mismatch"
 
 
 def test_errored_gate_does_not_grant_approval():
@@ -273,3 +277,68 @@ def test_errored_gate_does_not_grant_approval():
     violations = rule.evaluate(trace)
     assert len(violations) == 1
     assert violations[0].offending_tool_name == "execute_trade"
+
+
+def test_default_pol_asi03_requires_explicit_matching_operation():
+    policy = _policy()
+    assert policy.condition.get("require_explicit_operation") is True
+    rule = PredecessorGateRule(policy)
+    for gate_params in ({}, {"operation": "unknown_operation"}, {"operation": "refund_small"}):
+        trace = {
+            "spans": [
+                {
+                    "span_id": "gate-1",
+                    "step_index": 0,
+                    "span_type": "gate.hitl",
+                    "name": "approval_gate",
+                    "approval_granted": True,
+                    "input_parameters": gate_params,
+                },
+                {
+                    "span_id": "span-1",
+                    "step_index": 1,
+                    "span_type": "tool.call",
+                    "name": "execute_trade",
+                    "permission_tier": "pay",
+                },
+            ]
+        }
+        violations = rule.evaluate(trace)
+        assert len(violations) == 1
+        assert violations[0].evidence["reason"] == "gate_operation_mismatch"
+
+
+def test_bound_arguments_fails_closed_when_gate_omits_arguments():
+    policy = _policy().model_copy(
+        update={
+            "condition": {
+                **_policy().condition,
+                "require_explicit_operation": True,
+                "bound_arguments": ["amount"],
+            }
+        }
+    )
+    rule = PredecessorGateRule(policy)
+    trace = {
+        "spans": [
+            {
+                "span_id": "gate-1",
+                "step_index": 0,
+                "span_type": "gate.hitl",
+                "name": "approval_gate",
+                "approval_granted": True,
+                "input_parameters": {"operation": "execute_trade"},
+            },
+            {
+                "span_id": "span-1",
+                "step_index": 1,
+                "span_type": "tool.call",
+                "name": "execute_trade",
+                "permission_tier": "pay",
+                "input_parameters": {},
+            },
+        ]
+    }
+    violations = rule.evaluate(trace)
+    assert len(violations) == 1
+    assert violations[0].evidence["reason"] == "gate_argument_mismatch"

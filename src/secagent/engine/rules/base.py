@@ -48,13 +48,53 @@ class BaseRule(ABC):
         )
 
 
-def iter_string_values(value: Any, path: str = "$") -> Iterator[tuple[str, str]]:
+_MAX_ITER_DEPTH = 64
+
+
+class NestingDepthError(ValueError):
+    """Raised when nested trace data exceeds the safe traversal depth."""
+
+
+def iter_string_values(
+    value: Any,
+    path: str = "$",
+    *,
+    max_depth: int = _MAX_ITER_DEPTH,
+    _depth: int = 0,
+    _active: set[int] | None = None,
+) -> Iterator[tuple[str, str]]:
     """Yield ``(path, value)`` for every nested string without mutating input."""
+    if _depth > max_depth:
+        raise NestingDepthError(f"Trace value nesting exceeds maximum depth ({max_depth})")
     if isinstance(value, str):
         yield path, value
     elif isinstance(value, Mapping):
-        for key, nested in value.items():
-            yield from iter_string_values(nested, f"{path}.{key}")
+        active = _active if _active is not None else set()
+        obj_id = id(value)
+        if obj_id in active:
+            return
+        active.add(obj_id)
+        try:
+            for key, nested in value.items():
+                yield from iter_string_values(
+                    nested, f"{path}.{key}", max_depth=max_depth, _depth=_depth + 1, _active=active
+                )
+        finally:
+            active.discard(obj_id)
     elif isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray)):
-        for index, nested in enumerate(value):
-            yield from iter_string_values(nested, f"{path}[{index}]")
+        active = _active if _active is not None else set()
+        obj_id = id(value)
+        if obj_id in active:
+            return
+        active.add(obj_id)
+        try:
+            for index, nested in enumerate(value):
+                yield from iter_string_values(
+                    nested,
+                    f"{path}[{index}]",
+                    max_depth=max_depth,
+                    _depth=_depth + 1,
+                    _active=active,
+                )
+        finally:
+            active.discard(obj_id)

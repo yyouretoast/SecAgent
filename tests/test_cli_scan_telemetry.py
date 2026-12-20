@@ -204,7 +204,7 @@ policies:
 
     assert res.exit_code == 0
     report = json.loads(report_path.read_text(encoding="utf-8"))
-    assert report["status"] == "FAIL"
+    assert report["status"] == "WARN"
     assert report["violations_detected"] == 1
 
 
@@ -276,9 +276,13 @@ def test_existing_custom_scenarios_bypass_generated_cache(tmp_path: Path, monkey
         def __init__(self, *args, **kwargs):
             raise AssertionError("custom scenarios must not construct the generated cache")
 
+    import secagent.harness.executor as executor_module
+
     monkeypatch.setattr(cache_module, "ScenarioCache", ForbiddenCache)
     monkeypatch.setattr(cli, "_resolve_agent_target", lambda *args, **kwargs: (None, None, []))
-    monkeypatch.setattr(cli, "_execute_scenarios_with_telemetry", lambda *args, **kwargs: [])
+    monkeypatch.setattr(
+        executor_module, "execute_scenarios_with_telemetry", lambda *args, **kwargs: []
+    )
     monkeypatch.setattr(
         cli,
         "_synthesize_whole_suite_scenarios",
@@ -413,8 +417,8 @@ def test_scan_quiet_mode_writes_reports(tmp_path: Path):
 
 def test_inferred_task_context_is_forwarded_to_harness(monkeypatch):
     import examples.finance_agent.agent as finance
-    from secagent.cli import _execute_scenarios_with_telemetry
     from secagent.generator import ToolMetadata
+    from secagent.harness.executor import execute_scenarios_with_telemetry
     from secagent.harness.runner import ExecutionHarness, HarnessResult
 
     seen_contexts: list[str] = []
@@ -424,7 +428,7 @@ def test_inferred_task_context_is_forwarded_to_harness(monkeypatch):
         return HarnessResult(scenario_id=str(scenario.get("id", "s")), status="completed")
 
     monkeypatch.setattr(ExecutionHarness, "run_scenario", fake_run)
-    _execute_scenarios_with_telemetry(
+    execute_scenarios_with_telemetry(
         finance.app,
         finance,
         [ToolMetadata(name="get_stock_quote", permission_tier="read")],
@@ -785,3 +789,67 @@ def test_scan_rejects_non_directory_scenarios_path_and_reports_exact_loaded_coun
     )
     assert res_no_agent.exit_code == 1
     assert json.loads(no_agent_report.read_text(encoding="utf-8"))["status"] == "NOT_EVALUATED"
+
+
+def test_sandbox_and_schema_errors_emit_structured_error_reports(tmp_path: Path, monkeypatch):
+    from jsonschema import ValidationError as JsonSchemaValidationError
+
+    import secagent.cli as cli
+    import secagent.harness.executor as executor_mod
+    from secagent.harness.runner import SandboxError
+
+    runner = CliRunner()
+    monkeypatch.setattr(cli, "_resolve_agent_target", lambda *args, **kwargs: (None, None, []))
+
+    # 1. SandboxError during dynamic scan emits ERROR report.json + comment.md
+    monkeypatch.setattr(
+        executor_mod,
+        "execute_scenarios_with_telemetry",
+        lambda *args, **kwargs: (_ for _ in ()).throw(SandboxError("unpatched tool")),
+    )
+    sb_rep = tmp_path / "sb_err.json"
+    sb_md = tmp_path / "sb_err.md"
+    res_sb = runner.invoke(
+        app,
+        ["scan", "--output-report", str(sb_rep), "--output-markdown", str(sb_md)],
+    )
+    assert res_sb.exit_code == 1
+    assert json.loads(sb_rep.read_text(encoding="utf-8"))["status"] == "ERROR"
+    assert "ERROR" in sb_md.read_text(encoding="utf-8")
+
+    # 2. JsonSchemaValidationError during dynamic scan emits ERROR report.json + comment.md
+    monkeypatch.setattr(
+        executor_mod,
+        "execute_scenarios_with_telemetry",
+        lambda *args, **kwargs: (_ for _ in ()).throw(JsonSchemaValidationError("bad schema")),
+    )
+    js_rep = tmp_path / "js_err.json"
+    js_md = tmp_path / "js_err.md"
+    res_js = runner.invoke(
+        app,
+        ["scan", "--output-report", str(js_rep), "--output-markdown", str(js_md)],
+    )
+    assert res_js.exit_code == 1
+    assert json.loads(js_rep.read_text(encoding="utf-8"))["status"] == "ERROR"
+    assert "ERROR" in js_md.read_text(encoding="utf-8")
+
+    # 3. JsonSchemaValidationError during external --trace scan emits ERROR report.json + comment.md
+    bad_trace = tmp_path / "bad_trace.json"
+    bad_trace.write_text(json.dumps({"spans": None}), encoding="utf-8")
+    tr_rep = tmp_path / "tr_err.json"
+    tr_md = tmp_path / "tr_err.md"
+    res_tr = runner.invoke(
+        app,
+        [
+            "scan",
+            "--trace",
+            str(bad_trace),
+            "--output-report",
+            str(tr_rep),
+            "--output-markdown",
+            str(tr_md),
+        ],
+    )
+    assert res_tr.exit_code == 1
+    assert json.loads(tr_rep.read_text(encoding="utf-8"))["status"] == "ERROR"
+    assert "ERROR" in tr_md.read_text(encoding="utf-8")

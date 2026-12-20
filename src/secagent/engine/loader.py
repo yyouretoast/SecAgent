@@ -10,9 +10,46 @@ from typing import Any, Literal, get_args
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
-from secagent.sdk import PermissionTier
+from secagent.tiers import PermissionTier
 
 DEFAULT_POLICY_PATH = Path(__file__).resolve().parents[3] / "policies" / "security_rules.yaml"
+MAX_POLICY_BYTES = 1 * 1024 * 1024
+MAX_YAML_DEPTH = 32
+MAX_YAML_NODES = 10_000
+
+
+def _check_yaml_node_bounds(node: yaml.Node) -> None:
+    stack: list[tuple[yaml.Node, int]] = [(node, 1)]
+    visits = 0
+    while stack:
+        current, depth = stack.pop()
+        visits += 1
+        if depth > MAX_YAML_DEPTH:
+            raise yaml.YAMLError(f"YAML nesting depth exceeds maximum ({MAX_YAML_DEPTH})")
+        if visits > MAX_YAML_NODES:
+            raise yaml.YAMLError(f"YAML expanded node count exceeds maximum ({MAX_YAML_NODES})")
+        if isinstance(current, yaml.SequenceNode):
+            for item in current.value:
+                stack.append((item, depth + 1))
+        elif isinstance(current, yaml.MappingNode):
+            for key_node, val_node in current.value:
+                stack.append((key_node, depth + 1))
+                stack.append((val_node, depth + 1))
+
+
+def _load_yaml_bounded(raw_text: str) -> Any:
+    loader = yaml.SafeLoader(raw_text)
+    try:
+        try:
+            node = loader.get_single_node()
+        except RecursionError as exc:
+            raise yaml.YAMLError(f"YAML nesting depth exceeds maximum ({MAX_YAML_DEPTH})") from exc
+        if node is None:
+            return None
+        _check_yaml_node_bounds(node)
+        return loader.construct_document(node)
+    finally:
+        loader.dispose()
 
 
 class PolicyLoadError(Exception):
@@ -440,7 +477,10 @@ class PolicyLoader:
                 raise FileNotFoundError(f"Policy file does not exist: {self.path}")
 
             with self.path.open(encoding="utf-8") as handle:
-                raw = yaml.safe_load(handle)
+                raw_text = handle.read(MAX_POLICY_BYTES + 1)
+            if len(raw_text.encode("utf-8")) > MAX_POLICY_BYTES:
+                raise ValueError(f"Policy file exceeds maximum size of {MAX_POLICY_BYTES} bytes")
+            raw = _load_yaml_bounded(raw_text)
 
             if not isinstance(raw, dict):
                 raise ValueError("Policy file must contain a YAML mapping")

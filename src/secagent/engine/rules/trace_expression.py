@@ -5,12 +5,14 @@ from __future__ import annotations
 import ast
 import functools
 import re
+import re._constants as _re_constants
+import re._parser as _re_parser
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 from secagent.engine.loader import PolicyDefinition
 from secagent.engine.models import PolicyViolation
-from secagent.engine.rules.base import BaseRule, iter_string_values
+from secagent.engine.rules.base import BaseRule, NestingDepthError, iter_string_values
 
 _STR_METHODS = frozenset({"lower", "upper", "strip", "startswith", "endswith"})
 _MAPPING_METHODS = frozenset({"get", "keys"})
@@ -31,23 +33,63 @@ _BUILTIN_HELPER_NAMES = frozenset(
 _MAX_AST_NODES = 256
 _MAX_AST_DEPTH = 32
 _MAX_VALUE_SIZE = 100_000
+_MAX_VALUE_DEPTH = 64
 _MAX_INT_BITS = 2048
-_REDOS_NESTED_QUANTIFIER_RE = re.compile(
-    r"(?:"
-    r"\((?:[^()\\]|\\.)*[+*](?:[^()\\]|\\.)*\)\s*(?:[+*]|\{\d+,)"
-    r"|\((?:[^()\\]|\\.)*\|\s*(?:[^()\\]|\\.)*\)\s*(?:[+*]|\{\d+,)"
-    r"|\(\s*\((?:[^()\\]|\\.)*[+*?{}][^()]*\)\s*\)\s*(?:[+*]|\{\d+,)"
-    r"|\((?:[^()\\]|\\.)*\{\d+,\d*\}(?:[^()\\]|\\.)*\)\s*(?:[+*]|\{\d+,)"
-    r"|\\[1-9][+*]"
-    r")"
-)
+
+
+class _SandboxLimitError(ValueError):
+    """Hard resource-limit breach that must fail loudly rather than evaluate false."""
+
+
+def _is_variable_repeat(min_count: int, max_count: Any) -> bool:
+    return max_count is _re_constants.MAXREPEAT or min_count != max_count
+
+
+def _walk_regex_safety(subpattern: Any, *, in_repeat: bool, context: str, _depth: int = 0) -> None:
+    if _depth > _MAX_AST_DEPTH:
+        raise ValueError(f"Regex nesting depth exceeds maximum ({_MAX_AST_DEPTH}) in {context}")
+    for op, av in subpattern:
+        if op in (_re_constants.MAX_REPEAT, _re_constants.MIN_REPEAT):
+            min_count, max_count, inner = av
+            variable = _is_variable_repeat(min_count, max_count)
+            if in_repeat and variable:
+                raise ValueError(f"Potentially catastrophic nested quantifier regex in {context}")
+            _walk_regex_safety(
+                inner, in_repeat=in_repeat or variable, context=context, _depth=_depth + 1
+            )
+        elif op is _re_constants.POSSESSIVE_REPEAT:
+            _min_count, _max_count, inner = av
+            if in_repeat:
+                raise ValueError(f"Potentially catastrophic nested quantifier regex in {context}")
+            _walk_regex_safety(inner, in_repeat=False, context=context, _depth=_depth + 1)
+        elif op is _re_constants.BRANCH:
+            if in_repeat:
+                raise ValueError(f"Potentially catastrophic nested quantifier regex in {context}")
+            for branch in av[1]:
+                _walk_regex_safety(branch, in_repeat=False, context=context, _depth=_depth + 1)
+        elif op is _re_constants.GROUPREF:
+            if in_repeat:
+                raise ValueError(f"Potentially catastrophic nested quantifier regex in {context}")
+        elif op is _re_constants.SUBPATTERN:
+            _walk_regex_safety(av[3], in_repeat=in_repeat, context=context, _depth=_depth + 1)
+        elif op in (_re_constants.ASSERT, _re_constants.ASSERT_NOT):
+            _walk_regex_safety(av[1], in_repeat=in_repeat, context=context, _depth=_depth + 1)
+        elif op is _re_constants.ATOMIC_GROUP:
+            _walk_regex_safety(av, in_repeat=in_repeat, context=context, _depth=_depth + 1)
+        elif op is _re_constants.GROUPREF_EXISTS:
+            _walk_regex_safety(av[1], in_repeat=in_repeat, context=context, _depth=_depth + 1)
+            if av[2] is not None:
+                _walk_regex_safety(av[2], in_repeat=in_repeat, context=context, _depth=_depth + 1)
 
 
 def validate_regex_safety(pattern: str, *, context: str = "regex") -> None:
     if len(pattern) > 2000:
         raise ValueError(f"Regex in {context} exceeds maximum pattern length")
-    if _REDOS_NESTED_QUANTIFIER_RE.search(pattern):
-        raise ValueError(f"Potentially catastrophic nested quantifier regex in {context}")
+    try:
+        parsed = _re_parser.parse(pattern)
+    except (re.error, RecursionError) as exc:
+        raise ValueError(f"Invalid regex in {context}: {exc}") from exc
+    _walk_regex_safety(parsed, in_repeat=False, context=context)
     try:
         re.compile(pattern)
     except re.error as exc:
@@ -64,13 +106,15 @@ def _compile_regex(pattern: str) -> re.Pattern[str]:
     return re.compile(pattern)
 
 
-def _wrap_value(value: Any) -> Any:
+def _wrap_value(value: Any, _depth: int = 0) -> Any:
+    if _depth > _MAX_VALUE_DEPTH:
+        raise _SandboxLimitError(f"Value nesting exceeds maximum depth ({_MAX_VALUE_DEPTH})")
     if isinstance(value, Mapping):
         return _SafeProxy(value)
     if isinstance(value, list):
-        return [_wrap_value(item) for item in value]
+        return [_wrap_value(item, _depth + 1) for item in value]
     if isinstance(value, tuple):
-        return tuple(_wrap_value(item) for item in value)
+        return tuple(_wrap_value(item, _depth + 1) for item in value)
     return value
 
 
@@ -91,13 +135,15 @@ class _SafeProxy:
         return _wrap_value(self._data[key])
 
 
-def _unwrap(value: Any) -> Any:
+def _unwrap(value: Any, _depth: int = 0) -> Any:
+    if _depth > _MAX_VALUE_DEPTH:
+        raise _SandboxLimitError(f"Value nesting exceeds maximum depth ({_MAX_VALUE_DEPTH})")
     if isinstance(value, _SafeProxy):
         return value._data
     if isinstance(value, list):
-        return [_unwrap(item) for item in value]
+        return [_unwrap(item, _depth + 1) for item in value]
     if isinstance(value, tuple):
-        return tuple(_unwrap(item) for item in value)
+        return tuple(_unwrap(item, _depth + 1) for item in value)
     return value
 
 
@@ -274,7 +320,9 @@ def _bound_result(value: Any) -> Any:
     ):
         raise OverflowError("Integer result exceeds maximum allowed bit width")
     if isinstance(value, (str, bytes, list, tuple)) and len(value) > _MAX_VALUE_SIZE:
-        raise ValueError(f"Sequence result exceeds maximum allowed size ({_MAX_VALUE_SIZE})")
+        raise _SandboxLimitError(
+            f"Sequence result exceeds maximum allowed size ({_MAX_VALUE_SIZE})"
+        )
     return value
 
 
@@ -327,7 +375,7 @@ def _eval_node(
                 and isinstance(right, (str, bytes, list, tuple))
                 and len(left) + len(right) > _MAX_VALUE_SIZE
             ):
-                raise ValueError(
+                raise _SandboxLimitError(
                     f"Sequence result exceeds maximum allowed size ({_MAX_VALUE_SIZE})"
                 )
             return _bound_result(left + right)
@@ -541,8 +589,6 @@ class TraceExpressionRule(BaseRule):
             ValueError,
             ZeroDivisionError,
             AttributeError,
-            OverflowError,
-            re.error,
         )
 
         def _eval_with_gate_commit(env: Mapping[str, Any]) -> bool:
@@ -550,6 +596,8 @@ class TraceExpressionRule(BaseRule):
             gate_state["pending"].clear()
             try:
                 matched = bool(_eval_node(self._compiled, env, funcs))
+            except (_SandboxLimitError, NestingDepthError, OverflowError, re.error):
+                raise
             except eval_errors:
                 matched = False
             if not matched and gate_state["pending"]:
@@ -557,6 +605,8 @@ class TraceExpressionRule(BaseRule):
                 gate_state["force_no_gate"] = True
                 try:
                     matched_without_gate = bool(_eval_node(self._compiled, env, funcs))
+                except (_SandboxLimitError, NestingDepthError, OverflowError, re.error):
+                    raise
                 except eval_errors:
                     matched_without_gate = False
                 finally:

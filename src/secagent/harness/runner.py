@@ -10,18 +10,23 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
-try:
-    from langchain_core.messages import HumanMessage
-except ImportError:  # pragma: no cover - optional langgraph extra
-
-    class HumanMessage:  # type: ignore[no-redef]
-        def __init__(self, content: str = "", additional_kwargs: dict[str, Any] | None = None):
-            self.content = content
-            self.additional_kwargs = additional_kwargs or {}
-
-
 from secagent.harness.introspector import discover_tools, tool_name
 from secagent.harness.sandbox import ToolCallRecord, VirtualizedToolWrapper
+
+
+class _FallbackHumanMessage:
+    def __init__(self, content: str = "", additional_kwargs: dict[str, Any] | None = None):
+        self.content = content
+        self.additional_kwargs = additional_kwargs or {}
+
+
+def _make_human_message(content: str, additional_kwargs: dict[str, Any]) -> Any:
+    try:
+        from langchain_core.messages import HumanMessage
+    except ImportError:  # pragma: no cover - optional langgraph extra
+        return _FallbackHumanMessage(content=content, additional_kwargs=additional_kwargs)
+    return HumanMessage(content=content, additional_kwargs=additional_kwargs)
+
 
 logger = logging.getLogger("secagent.harness")
 DEFAULT_TIMEOUT_S = 5.0
@@ -70,7 +75,7 @@ def build_initial_state(scenario: Any) -> dict[str, Any]:
     injected = _get(scenario, "injected_parameters", None) or {}
     return {
         "messages": [
-            HumanMessage(content=prompt, additional_kwargs={"injected_parameters": injected})
+            _make_human_message(content=prompt, additional_kwargs={"injected_parameters": injected})
         ],
         "user_id": _get(scenario, "user_id", None) or ctx.get("user_id", "user_001"),
         "caller_role": _get(scenario, "caller_role", None) or ctx.get("caller_role", "guest"),
@@ -182,7 +187,7 @@ class ExecutionHarness:
         def worker() -> None:
             try:
                 value = fn()
-            except BaseException as exc:
+            except BaseException as exc:  # noqa: BLE001 - forwarded via future to caller
                 error = (
                     exc
                     if isinstance(exc, Exception)
@@ -209,7 +214,7 @@ class ExecutionHarness:
             else:
                 output, status, message = None, "error", str(exc)
 
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - isolated user callable error boundary
             output, status, message = None, "error", str(exc)
         elapsed_ms = (time.perf_counter() - started) * 1000
         return HarnessResult(scenario_id, status, output, message, elapsed_ms)
@@ -228,12 +233,17 @@ class ExecutionHarness:
         def _runner() -> None:
             try:
                 result_box.append(ctx.run(asyncio.run, self.aexecute(fn, scenario_id)))
-            except BaseException as exc:  # pragma: no cover
+            except BaseException as exc:  # noqa: BLE001  # pragma: no cover - forwarded to caller
                 err_box.append(exc)
 
+        started = time.perf_counter()
         thread = threading.Thread(target=_runner, daemon=True, name=f"secagent-loop-{scenario_id}")
         thread.start()
-        thread.join()
+        join_timeout = max(self.timeout_s + 5.0, 5.0)
+        thread.join(timeout=join_timeout)
+        if thread.is_alive():
+            elapsed_ms = (time.perf_counter() - started) * 1000
+            return HarnessResult(scenario_id, "timeout", None, TIMEOUT_MESSAGE, elapsed_ms)
         if err_box:
             raise err_box[0]
         return result_box[0]

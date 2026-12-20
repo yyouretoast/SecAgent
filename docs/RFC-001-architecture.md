@@ -43,7 +43,7 @@ SecAgent delivers a deterministic CLI, GitHub Action, and optional runtime SDK t
 
 ```mermaid
 flowchart TD
-    PR["Pull Request / Developer CLI"] --> S5["Subsystem 5: CLI & GitHub Action<br/>(action.yml · cli.py · ui.py · app.py)"]
+    PR["Pull Request / Developer CLI"] --> S5["Subsystem 5: CLI & GitHub Action<br/>(action.yml · cli.py · cli_helpers.py · ui.py)"]
 
     S5 -->|"secagent scan / fuzz / generate"| S3["Subsystem 3: Dynamic Scenario Generator<br/>(generator/ · SchemaDirectedFuzzer · ScenarioCache)"]
     S5 -->|"secagent scan-mcp"| MCP["MCP Supply-Chain Scanner<br/>(mcp_scanner.py · SHA-256 Pins)"]
@@ -113,10 +113,10 @@ flowchart TD
 
 [`reporter.py`](../src/secagent/engine/reporter.py) emits JSON audit reports (with `blocking_violations` and coverage/utility metrics) and SARIF 2.1.0 documents with deterministic `partialFingerprints`, `defaultConfiguration.level`, GitHub Code Scanning `security-severity` scores, and OWASP `tags`.
 
-### Subsystem 5: GitHub Action, CLI & Audit Dashboard (`action.yml`, `cli.py`, `reporting/`, `ui.py`, `app.py`)
+### Subsystem 5: GitHub Action & CLI (`action.yml`, `cli.py`, `cli_helpers.py`, `ui.py`)
 
-- **Core-Only Packaging:** Core CLI (`scan --trace`, `scan-mcp`, `PolicyEngine`, `SecAgentGuardrail`) has **zero top-level `langgraph`, `langchain_core`, or `streamlit` imports** — verified in CI by the `Core Wheel Packaging (No LangGraph)` job.
-- **Commands:** `scan` (`test`), `scan-mcp`, `generate`, `fuzz --execute`, and `serve --baseline`.
+- **Core-Only Packaging:** Core CLI (`scan --trace`, `scan-mcp`, `PolicyEngine`, `SecAgentGuardrail`) has **zero top-level `langgraph` or `langchain_core` imports** — verified in CI by the `Core Wheel Packaging (No LangGraph)` job.
+- **Commands:** `scan` (`test`), `scan-mcp`, `generate`, and `fuzz --execute`.
 - **GitHub Action ([`action.yml`](../action.yml)):** Composite runner exposing `agent_entrypoint`, `policies`, `scenarios`, `trace`, `isolate`, `block_network`, `pass_env`, `timeout`, `output_report`, `output_markdown`, `output_sarif`, and `post_comment`; writes `$GITHUB_STEP_SUMMARY`, upserts sticky PR comments (`<!-- secagent-security-gate -->`), and exits `1` on blocking violations.
 
 ---
@@ -146,7 +146,7 @@ flowchart TD
 
 | Criterion | Verified Result | Notes / Scope Boundary |
 | :--- | :--- | :--- |
-| **Automated Test Suite** | **569 passed** (`Py 3.11 / 3.12 / 3.13`) | `pytest tests/ -v`, `ruff`, `mypy src/secagent` green |
+| **Automated Test Suite** | **592 passed** (`Py 3.11 / 3.12 / 3.13`) | `pytest tests/ -v`, `ruff`, `mypy src/secagent` green |
 | **Core Wheel Isolation** | **Pass** (zero LangGraph installed) | Verified via CI `Core Wheel Packaging (No LangGraph)` job |
 | **In-Process Policy Eval Latency** | **`< 10 ms`** (eval), **`~1.5 s`** (full scan) | Well under `< 10 s` CI target |
 | **Parallel `--isolate` Latency** | **`~10.6 s`** (`devops_agent`, 12 scenarios) | Bounded `ThreadPoolExecutor` subprocess pool |
@@ -161,4 +161,4 @@ flowchart TD
 
 1. **Deterministic Trace Rules vs. LLM-as-a-Judge:** Chose deterministic rule evaluation over LLM judges for sub-10ms, zero-cost, reproducible PR gates; accepts that regex/structural policies require explicit updates for novel semantic attacks.
 2. **Pre-Merge CI Gate + Opt-In Runtime Middleware:** Primary focus is pre-merge CI with dry-run sandboxing and baseline diffs to avoid production outages, while `SecAgentGuardrail` reuses the exact same `PolicyEngine` for teams opting into runtime enforcement.
-3. **Optional Framework Extras:** Moved `langgraph`, `langchain-core`, and `streamlit` to optional extras so OTLP trace auditing, MCP supply-chain scanning, and CI policy evaluation install lightly in non-LangGraph stacks.
+3. **Optional Framework Extras:** Moved `langgraph` and `langchain-core` to optional extras so OTLP trace auditing, MCP supply-chain scanning, and CI policy evaluation install lightly in non-LangGraph stacks.

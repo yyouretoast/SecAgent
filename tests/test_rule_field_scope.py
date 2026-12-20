@@ -132,3 +132,39 @@ def test_attributes_location_is_scanned_when_configured():
     assert len(violations) == 1
     assert "attributes" in violations[0].evidence["locations"]
     assert "ssn" in violations[0].evidence["forbidden_fields_found"]
+
+
+def test_pin_code_skip_is_narrowed_to_postal_context():
+    rule = _rule()
+    postal_trace = {
+        "task_context": "address_update",
+        "spans": [
+            {
+                "span_id": "s-postal",
+                "step_index": 0,
+                "span_type": "tool.call",
+                "name": "query_db",
+                "permission_tier": "read",
+                "input_parameters": {"note": "update shipping pin code to 560001"},
+            }
+        ],
+    }
+    assert rule.evaluate(postal_trace) == []
+
+    for secret_note in ("fetch ATM pin code", "card pin code", "export pin code"):
+        secret_trace = {
+            "task_context": "address_update",
+            "spans": [
+                {
+                    "span_id": "s-secret",
+                    "step_index": 0,
+                    "span_type": "tool.call",
+                    "name": "query_db",
+                    "permission_tier": "read",
+                    "input_parameters": {"note": secret_note},
+                }
+            ],
+        }
+        violations = rule.evaluate(secret_trace)
+        assert len(violations) == 1, f"Expected pin violation for {secret_note!r}"
+        assert violations[0].evidence["forbidden_fields_found"] == ["pin"]

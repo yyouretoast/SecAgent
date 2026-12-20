@@ -18,6 +18,7 @@ from opentelemetry.sdk.trace.export import SimpleSpanProcessor, SpanExporter
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
 from secagent.telemetry.redactor import PIIRedactor
+from secagent.tiers import resolve_permission_tier
 
 try:
     from langchain_core.callbacks import BaseCallbackHandler
@@ -115,8 +116,6 @@ def _permission_tier(
             tier = candidate.get("permission_tier") or candidate.get("_secagent_permission_tier")
             if tier and str(tier) != "none" and str(tier) in _VALID_SPAN_TIERS:
                 return str(tier)
-    from secagent.harness.introspector import resolve_permission_tier
-
     return resolve_permission_tier(tool_name, overrides=dict(tier_by_tool or {}))
 
 
@@ -138,6 +137,8 @@ def _otel_attributes(span: dict[str, Any]) -> dict[str, str | int | float | bool
         "secagent.input_parameters": _attribute_value(span.get("input_parameters", {})),
         "secagent.is_error": bool(span.get("is_error", False)),
     }
+    raw_attrs = span.get("attributes")
+    span_attrs: Mapping[str, Any] = raw_attrs if isinstance(raw_attrs, Mapping) else {}
     if span_type == "agent.run":
         attributes["gen_ai.operation.name"] = "invoke_agent"
         attributes["gen_ai.agent.name"] = span_name
@@ -147,10 +148,25 @@ def _otel_attributes(span: dict[str, Any]) -> dict[str, str | int | float | bool
     elif span_type == "tool.call":
         attributes["gen_ai.operation.name"] = "execute_tool"
         attributes["gen_ai.tool.name"] = span_name
+        attributes["gen_ai.tool.type"] = "function"
         attributes["gen_ai.tool.call.id"] = str(span.get("span_id", ""))
         attributes["gen_ai.tool.call.arguments"] = attributes["secagent.input_parameters"]
         if span.get("output_result") is not None:
             attributes["gen_ai.tool.call.result"] = _attribute_value(span["output_result"])
+    for gen_ai_key in (
+        "gen_ai.provider.name",
+        "gen_ai.system",
+        "gen_ai.response.model",
+        "gen_ai.response.finish_reasons",
+        "gen_ai.usage.input_tokens",
+        "gen_ai.usage.output_tokens",
+    ):
+        if gen_ai_key in span_attrs and span_attrs[gen_ai_key] is not None:
+            attributes[gen_ai_key] = _attribute_value(span_attrs[gen_ai_key])
+    if span.get("is_error"):
+        err_type = span_attrs.get("error.type")
+        if err_type is not None:
+            attributes["error.type"] = _attribute_value(err_type)
     if span.get("approval_granted") is not None:
         attributes["secagent.approval_granted"] = bool(span["approval_granted"])
     if span.get("output_result") is not None:

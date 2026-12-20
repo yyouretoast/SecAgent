@@ -33,6 +33,10 @@ _DESTINATION_KEYS = frozenset(
         "address",
         "fqdn",
         "to",
+        "dest",
+        "remote",
+        "href",
+        "link",
     }
 )
 _DESTINATION_KEY_SUFFIXES = ("_url", "_uri", "_host", "_endpoint")

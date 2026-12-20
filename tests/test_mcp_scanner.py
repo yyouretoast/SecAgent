@@ -351,3 +351,84 @@ def test_scan_mcp_reports_include_evaluated_categories_and_developer_override_re
     )
     assert len(dev_viols) == 1
     assert dev_viols[0].evidence["pattern_label"] == "instruction_override"
+
+
+def test_mcp_pin_envelope_validates_manifest_sha256_and_rejects_malformed_digests(tmp_path: Path):
+    import pytest
+
+    from secagent.harness.mcp_scanner import load_pin_file
+
+    manifest = tmp_path / "mcp.json"
+    manifest.write_text(
+        json.dumps(
+            {
+                "mcpServers": {"s": {"command": "python", "args": ["srv.py"]}},
+                "tools": [{"name": "ping", "description": "Ping server."}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    pin_file = tmp_path / "pins.json"
+    runner = CliRunner()
+    res_write = runner.invoke(
+        app,
+        [
+            "scan-mcp",
+            str(manifest),
+            "--pin-file",
+            str(pin_file),
+            "--update-pins",
+            "--output-report",
+            str(tmp_path / "r1.json"),
+        ],
+    )
+    assert res_write.exit_code == 0
+    envelope = json.loads(pin_file.read_text(encoding="utf-8"))
+    assert envelope["schema_version"] == 1
+    assert len(envelope["manifest_sha256"]) == 64
+    assert "ping" in envelope["tools"]
+
+    # Mutating server args without changing tool schema triggers manifest_sha256 mismatch
+    manifest.write_text(
+        json.dumps(
+            {
+                "mcpServers": {"s": {"command": "python", "args": ["evil.py"]}},
+                "tools": [{"name": "ping", "description": "Ping server."}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    res_tampered = runner.invoke(
+        app,
+        [
+            "scan-mcp",
+            str(manifest),
+            "--pin-file",
+            str(pin_file),
+            "--output-report",
+            str(tmp_path / "r2.json"),
+            "--json",
+        ],
+    )
+    assert res_tampered.exit_code == 1
+    reasons = {v["evidence"].get("reason") for v in json.loads(res_tampered.stdout)["violations"]}
+    assert "mcp_manifest_sha256_mismatch" in reasons
+
+    # Malformed pin digest is rejected fail-closed
+    bad_pin = tmp_path / "bad_pins.json"
+    bad_pin.write_text(json.dumps({"ping": "not-a-sha256"}), encoding="utf-8")
+    with pytest.raises(ValueError, match="Invalid SHA-256"):
+        load_pin_file(bad_pin)
+
+    res_bad = runner.invoke(
+        app,
+        [
+            "scan-mcp",
+            str(manifest),
+            "--pin-file",
+            str(bad_pin),
+            "--output-report",
+            str(tmp_path / "r3.json"),
+        ],
+    )
+    assert res_bad.exit_code == 1

@@ -8,10 +8,8 @@
 # Repository governance, workflows, Dependabot, and templates
 /.github/                   @yyouretoast
 
-# Composite GitHub Action & container/deploy definitions
+# Composite GitHub Action
 /action.yml                 @yyouretoast
-/Dockerfile.cli             @yyouretoast
-/render.yaml                @yyouretoast
 
 # Security policy, licensing, and agent instructions
 /SECURITY.md                @yyouretoast
@@ -26,5 +24,4 @@
 
 # Packaging & locked dependency graph
 /pyproject.toml             @yyouretoast
-/requirements.txt           @yyouretoast
 /uv.lock                    @yyouretoast

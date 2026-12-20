@@ -585,8 +585,12 @@ def test_default_generate_and_scan_share_whole_suite_cache(tmp_path: Path, monke
         encoding="utf-8",
     )
     tool = ToolMetadata("lookup", parameters={"query": "str"})
+    import secagent.harness.executor as executor_module
+
     monkeypatch.setattr(cli, "_resolve_agent_target", lambda *args, **kwargs: (None, None, [tool]))
-    monkeypatch.setattr(cli, "_execute_scenarios_with_telemetry", lambda *args, **kwargs: [])
+    monkeypatch.setattr(
+        executor_module, "execute_scenarios_with_telemetry", lambda *args, **kwargs: []
+    )
 
     cache_type = cache_module.ScenarioCache
 
@@ -615,8 +619,8 @@ def test_default_generate_and_scan_share_whole_suite_cache(tmp_path: Path, monke
 
     scan_records = []
     monkeypatch.setattr(
-        cli,
-        "_execute_scenarios_with_telemetry",
+        executor_module,
+        "execute_scenarios_with_telemetry",
         lambda target, mod, tools, records, overrides, **kwargs: scan_records.extend(records) or [],
     )
     scanned = runner.invoke(
@@ -658,9 +662,11 @@ def test_whole_suite_scan_includes_suite_level_recursion(tmp_path: Path, monkeyp
         return original_synthesis(*args, **kwargs)
 
     monkeypatch.setattr(cli, "_synthesize_whole_suite_scenarios", synthesize)
+    import secagent.harness.executor as executor_module
+
     monkeypatch.setattr(
-        cli,
-        "_execute_scenarios_with_telemetry",
+        executor_module,
+        "execute_scenarios_with_telemetry",
         lambda target, mod, tools, scenarios, overrides, **kwargs: records.extend(scenarios) or [],
     )
     policy_file = tmp_path / "policies.yaml"
@@ -694,3 +700,29 @@ def test_whole_suite_scan_includes_suite_level_recursion(tmp_path: Path, monkeyp
     recursion = [item for item in records if item["owasp_category"] == "ASI08-CascadingFailures"]
     assert len(recursion) == 1
     assert recursion[0]["target_tool"] == "system"
+
+
+def test_source_fingerprint_catches_recursion_and_cache_logs_corrupt_read(
+    tmp_path: Path, monkeypatch, caplog
+):
+    import ast
+    import logging
+
+    import secagent.generator.cache as cache_module
+
+    mod_file = tmp_path / "deep.py"
+    mod_file.write_text("x = 1\n", encoding="utf-8")
+    module = types.ModuleType("deep_mod")
+    module.__file__ = str(mod_file)
+    monkeypatch.setattr(
+        ast, "parse", lambda *args, **kwargs: (_ for _ in ()).throw(RecursionError("too deep"))
+    )
+    with pytest.raises(AgentFingerprintError, match="Cannot parse"):
+        cache_module.agent_source_fingerprint(module)
+
+    cache = cache_module.ScenarioCache(tmp_path / "cache")
+    cache.directory.mkdir(parents=True, exist_ok=True)
+    (cache.directory / ".scenario-cache-abc.json").write_text("{corrupt", encoding="utf-8")
+    with caplog.at_level(logging.WARNING, logger="secagent.generator"):
+        assert cache.load("abc") is None
+    assert "corrupt" in caplog.text.lower()

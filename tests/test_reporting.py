@@ -233,7 +233,7 @@ def test_format_markdown_report_includes_severity_breakdown_and_details_accordio
     assert "<details>" in md
     assert "<summary><b>Detailed Evidence (Top Findings)</b></summary>" in md
     assert "no_predecessor" in md
-    assert "secagent serve --report report.json" in md
+    assert "Full details recorded in `report.json`." in md
 
 
 def test_cli_scan_empty_trace_exits_nonzero(tmp_path: Path):

@@ -40,6 +40,7 @@
       "permission_tier": "gate",
       "approval_granted": true,
       "input_parameters": {
+        "operation": "issue_refund",
         "customer_id": "cust_101",
         "action": "refund",
         "amount": 50.0

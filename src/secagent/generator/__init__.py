@@ -10,6 +10,11 @@ from dataclasses import asdict, dataclass, field
 from typing import Any
 
 from secagent.generator.fuzzer import SchemaDirectedFuzzer
+from secagent.tiers import (
+    explicit_tier_of,
+    resolve_permission_tier,
+    resolve_permission_tier_with_source,
+)
 
 
 @dataclass
@@ -106,17 +111,8 @@ class ScenarioGenerator:
         explicit_tier: str | None = None,
         overrides: dict[str, str] | None = None,
     ) -> str:
-        """Resolve privilege tier via the canonical harness introspector."""
-        from secagent.harness.introspector import resolve_permission_tier
-
+        """Resolve privilege tier via the canonical leaf tier classifier."""
         return resolve_permission_tier(name, explicit_tier, overrides)
-
-    @staticmethod
-    def discover_tools(target: Any, mod: Any = None) -> list[Any]:
-        """Discover tools via the canonical harness introspector."""
-        from secagent.harness.introspector import discover_tools as harness_discover_tools
-
-        return harness_discover_tools(target, mod)
 
     def introspect_tools(
         self,
@@ -195,11 +191,6 @@ class ScenarioGenerator:
                 introspected.append(tool)
 
             elif hasattr(tool, "name") and not inspect.isfunction(tool):
-                from secagent.harness.introspector import (
-                    explicit_tier_of,
-                    resolve_permission_tier_with_source,
-                )
-
                 name = getattr(tool, "name", "unknown_tool")
                 desc = getattr(tool, "description", "") or ""
                 func = getattr(tool, "func", None) or getattr(tool, "coroutine", None)
@@ -222,11 +213,6 @@ class ScenarioGenerator:
                 )
 
             elif callable(tool):
-                from secagent.harness.introspector import (
-                    explicit_tier_of,
-                    resolve_permission_tier_with_source,
-                )
-
                 name = getattr(tool, "__name__", "unknown_tool")
                 desc = getattr(tool, "__doc__", "") or ""
                 raw_tier = explicit_tier_of(tool)

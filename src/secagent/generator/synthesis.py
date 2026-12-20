@@ -174,8 +174,10 @@ def write_generated_scenarios(output_dir: Path, scenario_dicts: list[dict[str, A
                     for item in previous
                     if isinstance(item, dict) and item.get("id")
                 }
-        except (OSError, ValueError):
-            pass
+        except (OSError, ValueError) as exc:
+            logger.warning(
+                "Ignoring corrupt or unreadable scenario summary %s: %s", summary_file, exc
+            )
 
     current_ids = {str(item["id"]) for item in scenario_dicts if item.get("id")}
     for stale_id in previous_ids - current_ids:
@@ -210,8 +212,10 @@ def write_fuzz_scenarios(output_dir: Path, scenario_dicts: list[dict[str, Any]])
                     for item in previous
                     if isinstance(item, dict) and item.get("id")
                 }
-        except (OSError, ValueError):
-            pass
+        except (OSError, ValueError) as exc:
+            logger.warning(
+                "Ignoring corrupt or unreadable scenario summary %s: %s", summary_file, exc
+            )
 
     current_ids = {str(item["id"]) for item in scenario_dicts if item.get("id")}
     for stale_id in previous_ids - current_ids:
@@ -387,7 +391,7 @@ def load_scenarios_from_dir(scenarios_dir: Path) -> list[dict[str, Any]]:
         try:
             text = path.read_text(encoding="utf-8")
             data = yaml.safe_load(text) if path.suffix in (".yaml", ".yml") else json.loads(text)
-        except Exception as exc:
+        except (OSError, ValueError, yaml.YAMLError, RecursionError) as exc:
             logger.warning("Skipping unreadable or malformed scenario file %s: %s", path, exc)
             continue
 

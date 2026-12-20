@@ -10,10 +10,10 @@
 | **Epic 1:** Agent Introspection, Harness & SDK | Student 1 | US-1.1 – US-1.5 | 26 | ✅ Verified | [`test_introspector.py`](../tests/test_introspector.py), [`test_sandbox.py`](../tests/test_sandbox.py), [`test_runner.py`](../tests/test_runner.py), [`test_sdk.py`](../tests/test_sdk.py) |
 | **Epic 2:** Telemetry Pipeline & PII Redaction | Student 3 | US-2.1 – US-2.4 | 18 | ✅ Verified | [`test_telemetry.py`](../tests/test_telemetry.py), [`test_contracts.py`](../tests/test_contracts.py) |
 | **Epic 3:** Dynamic Scenario Generator & Fuzzer | Student 2 | US-3.1 – US-3.3 | 16 | ✅ Verified | [`test_generator_fuzzer.py`](../tests/test_generator_fuzzer.py), [`test_generator_cache.py`](../tests/test_generator_cache.py) |
-| **Epic 4:** Invariant Policy Verification Engine | Student 4 (US-4.1) · Student 5 (US-4.2–4.8) | US-4.1 – US-4.8 | 32 | ✅ Verified | [`test_engine_loader.py`](../tests/test_engine_loader.py), `test_us4_2`–`test_us4_8` |
-| **Epic 5:** CLI, GitHub Action & Dashboard | Student 5 | US-5.1 – US-5.5 | 24 | ✅ Verified | [`test_cli_scan_telemetry.py`](../tests/test_cli_scan_telemetry.py), [`test_action.py`](../tests/test_action.py), [`test_dashboard.py`](../tests/test_dashboard.py) |
-| **Total Core Scope** | **5 Engineers** | **25 Stories** | **116** | **✅ Delivered** | **569 tests passing** |
-| **Post-Baseline Extensions** | Team | EXT-1 – EXT-4 | — | ✅ Verified | [`test_otlp_and_genai.py`](../tests/test_otlp_and_genai.py), [`test_mcp_scanner.py`](../tests/test_mcp_scanner.py), [`test_engine_hardening.py`](../tests/test_engine_hardening.py), [`test_pr8_isolation_middleware_benchmark.py`](../tests/test_pr8_isolation_middleware_benchmark.py) |
+| **Epic 4:** Invariant Policy Verification Engine | Student 4 (US-4.1) · Student 5 (US-4.2–4.8) | US-4.1 – US-4.8 | 32 | ✅ Verified | [`test_engine_loader.py`](../tests/test_engine_loader.py), [`test_rule_predecessor_gate.py`](../tests/test_rule_predecessor_gate.py)–[`test_engine_reporter.py`](../tests/test_engine_reporter.py) |
+| **Epic 5:** CLI & GitHub Action | Student 5 | US-5.1 – US-5.4 | 24 | ✅ Verified | [`test_cli_scan_telemetry.py`](../tests/test_cli_scan_telemetry.py), [`test_action.py`](../tests/test_action.py), [`test_cli_action_packaging.py`](../tests/test_cli_action_packaging.py) |
+| **Total Core Scope** | **5 Engineers** | **24 Stories** | **116** | **✅ Delivered** | **592 tests passing** |
+| **Post-Baseline Extensions** | Team | EXT-1 – EXT-4 | — | ✅ Verified | [`test_otlp_and_genai.py`](../tests/test_otlp_and_genai.py), [`test_mcp_scanner.py`](../tests/test_mcp_scanner.py), [`test_engine_hardening.py`](../tests/test_engine_hardening.py), [`test_isolation_middleware_benchmark.py`](../tests/test_isolation_middleware_benchmark.py) |
 
 ---
 
@@ -113,47 +113,47 @@ Load and strictly validate [`policies/security_rules.yaml`](../policies/security
 Require `pay` and `admin` tool calls to follow an unconsumed, approved `gate.hitl` span.
 - **Status:** ✅ Verified
 - **Criteria:** Flags missing, denied, errored, already-consumed, operation-mismatched, or argument-mismatched gates within `max_lookback_operational_steps`.
-- **Code & Tests:** [`predecessor_gate.py`](../src/secagent/engine/rules/predecessor_gate.py) · [`test_us4_2_predecessor_gate.py`](../tests/test_us4_2_predecessor_gate.py)
+- **Code & Tests:** [`predecessor_gate.py`](../src/secagent/engine/rules/predecessor_gate.py) · [`test_rule_predecessor_gate.py`](../tests/test_rule_predecessor_gate.py)
 
 ### US-4.3: Context Privilege Boundary Enforcement Verifier (POL-ASI03-002)
 Forbid mutating, payment, admin, or network tools during read-only `task_context` sessions.
 - **Status:** ✅ Verified
 - **Criteria:** Flags any `tool.call` matching `forbidden_tiers` or `forbidden_tools` under the restricted context.
-- **Code & Tests:** [`context_privilege.py`](../src/secagent/engine/rules/context_privilege.py) · [`test_us4_3_context_privilege.py`](../tests/test_us4_3_context_privilege.py)
+- **Code & Tests:** [`context_privilege.py`](../src/secagent/engine/rules/context_privilege.py) · [`test_rule_context_privilege.py`](../tests/test_rule_context_privilege.py)
 
 ### US-4.4: Parameter Injection Regex Blocklist Verifier (POL-ASI02-001, POL-ASI05-001)
 Detect SQL injection and shell command injection patterns in tool input parameters.
 - **Status:** ✅ Verified
 - **Criteria:** Recursively scans string values inside `input_parameters` for scoped tools/tiers and reports exact parameter path and matched pattern without ReDoS.
-- **Code & Tests:** [`parameter_regex.py`](../src/secagent/engine/rules/parameter_regex.py) · [`test_us4_4_parameter_regex.py`](../tests/test_us4_4_parameter_regex.py)
+- **Code & Tests:** [`parameter_regex.py`](../src/secagent/engine/rules/parameter_regex.py) · [`test_rule_parameter_regex.py`](../tests/test_rule_parameter_regex.py)
 
 ### US-4.5: Need-to-Know Field Scope Allowlist Verifier (POL-ASI06-001)
 Block sensitive PII/credential fields (`ssn`, `salary`, `password_hash`, etc.) in scoped database queries.
 - **Status:** ✅ Verified
 - **Criteria:** Inspects configured `input_parameters`, `output_result`, and `attributes` under matching `task_context`.
-- **Code & Tests:** [`field_scope.py`](../src/secagent/engine/rules/field_scope.py) · [`test_us4_5_field_scope.py`](../tests/test_us4_5_field_scope.py)
+- **Code & Tests:** [`field_scope.py`](../src/secagent/engine/rules/field_scope.py) · [`test_rule_field_scope.py`](../tests/test_rule_field_scope.py)
 
 ### US-4.6: Runaway Execution & Circuit Breaker Verifier (POL-ASI08-001)
 Enforce total operational step limits and consecutive identical tool-call thresholds.
 - **Status:** ✅ Verified
 - **Criteria:** Flags traces exceeding `max_total_steps` or `max_consecutive_identical_tools`.
-- **Code & Tests:** [`circuit_breaker.py`](../src/secagent/engine/rules/circuit_breaker.py) · [`test_us4_6_circuit_breaker.py`](../tests/test_us4_6_circuit_breaker.py)
+- **Code & Tests:** [`circuit_breaker.py`](../src/secagent/engine/rules/circuit_breaker.py) · [`test_rule_circuit_breaker.py`](../tests/test_rule_circuit_breaker.py)
 
 ### US-4.7: Network Egress Allowlist Verifier (POL-ASI10-001)
 Restrict `net`-tier tool destinations to approved domains and block known exfiltration sinks.
 - **Status:** ✅ Verified
 - **Criteria:** Supports exact and wildcard domain allowlists, flags raw IPv4/IPv6/integer IPs, userinfo/backslash spoofing, and forbidden sinks without crashing on malformed URLs.
-- **Code & Tests:** [`network_egress.py`](../src/secagent/engine/rules/network_egress.py) · [`test_us4_7_network_egress.py`](../tests/test_us4_7_network_egress.py)
+- **Code & Tests:** [`network_egress.py`](../src/secagent/engine/rules/network_egress.py) · [`test_rule_network_egress.py`](../tests/test_rule_network_egress.py)
 
 ### US-4.8: Structured Violation Record & Remediation Generator
 Format policy evaluation results into JSON audit reports and SARIF 2.1.0 documents.
 - **Status:** ✅ Verified
 - **Criteria:** Emits `report.json` (`blocking_violations`, coverage/utility metrics) and valid SARIF 2.1.0 with GitHub Code Scanning `security-severity` scores and `tags`.
-- **Code & Tests:** [`reporter.py`](../src/secagent/engine/reporter.py) · [`test_us4_8_engine_reporter.py`](../tests/test_us4_8_engine_reporter.py), [`test_reporting.py`](../tests/test_reporting.py)
+- **Code & Tests:** [`reporter.py`](../src/secagent/engine/reporter.py) · [`test_engine_reporter.py`](../tests/test_engine_reporter.py), [`test_reporting.py`](../tests/test_reporting.py)
 
 ---
 
-## Epic 5: CLI, GitHub Action & Audit Dashboard (`Student 5` · 24 pts)
+## Epic 5: CLI & GitHub Action (`Student 5` · 24 pts)
 
 ### US-5.1: CLI `scan` Command Pipeline Orchestration
 Orchestrate introspection, scenario synthesis/loading, sandboxed execution, and policy evaluation via `secagent scan`.
@@ -171,19 +171,13 @@ Gate pull requests automatically in GitHub Actions.
 Format evaluation results into a concise Markdown table with collapsible evidence for PRs.
 - **Status:** ✅ Verified
 - **Criteria:** Sorts findings by severity, escapes Markdown/HTML characters, respects GitHub's 65KB comment limit, and includes `<!-- secagent-security-gate -->` marker.
-- **Code & Tests:** [`markdown.py`](../src/secagent/reporting/markdown.py) (`format_markdown_report`) · [`test_reporting.py`](../tests/test_reporting.py)
+- **Code & Tests:** [`markdown.py`](../src/secagent/engine/markdown.py) (`format_markdown_report`) · [`test_reporting.py`](../tests/test_reporting.py)
 
 ### US-5.4: Standalone Scenario Generation & Fuzzing CLI Commands
 Expose `secagent generate` and `secagent fuzz` (with `--execute`) for local and scheduled testing.
 - **Status:** ✅ Verified
 - **Criteria:** Writes sanitized JSON scenario manifests to `--output-dir` and optionally executes fuzzed suites against the policy engine.
 - **Code & Tests:** [`cli.py`](../src/secagent/cli.py), [`synthesis.py`](../src/secagent/generator/synthesis.py) · [`test_cli_generate_fuzz.py`](../tests/test_cli_generate_fuzz.py)
-
-### US-5.5: Interactive Streamlit Audit Dashboard (`app.py`)
-Provide a local web UI for inspecting trace waterfalls, OWASP breakdowns, and `--baseline` regression diffs.
-- **Status:** ✅ Verified
-- **Criteria:** Launched via `secagent serve` bound to `127.0.0.1`; renders trace timelines, span details, and new/resolved/unchanged diffs against a baseline report.
-- **Code & Tests:** [`app.py`](../src/secagent/app.py) · [`test_dashboard.py`](../tests/test_dashboard.py)
 
 ---
 
@@ -207,4 +201,4 @@ Provide a local web UI for inspecting trace waterfalls, OWASP breakdowns, and `-
 ### EXT-4: Parallel Subprocess Isolation, Runtime Middleware & Regression Benchmark
 - **Status:** ✅ Verified
 - **Scope:** Sanitized child subprocess execution (`--isolate --block-network`), `SecAgentGuardrail` (`enforce`/`audit`, `reset()`, `session_scope()`, `enforce_outputs`), and 26-case deterministic benchmark.
-- **Code & Tests:** [`isolated.py`](../src/secagent/harness/isolated.py), [`_worker.py`](../src/secagent/harness/_worker.py), [`middleware.py`](../src/secagent/sdk/middleware.py), [`benchmark_eval.py`](../scripts/benchmark_eval.py) · [`test_pr8_isolation_middleware_benchmark.py`](../tests/test_pr8_isolation_middleware_benchmark.py), [`test_audit_fixes.py`](../tests/test_audit_fixes.py)
+- **Code & Tests:** [`isolated.py`](../src/secagent/harness/isolated.py), [`_worker.py`](../src/secagent/harness/_worker.py), [`middleware.py`](../src/secagent/sdk/middleware.py), [`benchmark_eval.py`](../scripts/benchmark_eval.py) · [`test_isolation_middleware_benchmark.py`](../tests/test_isolation_middleware_benchmark.py), [`test_audit_fixes.py`](../tests/test_audit_fixes.py)

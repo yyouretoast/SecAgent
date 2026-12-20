@@ -1,1 +1,0 @@
-"""Packaged SecAgent JSON schemas."""

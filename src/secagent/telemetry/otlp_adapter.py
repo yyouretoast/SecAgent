@@ -9,11 +9,12 @@ import uuid
 from collections.abc import Mapping
 from typing import Any
 
-from secagent.harness.introspector import resolve_permission_tier
 from secagent.telemetry.redactor import PIIRedactor
+from secagent.tiers import resolve_permission_tier
 
 _VALID_SPAN_TIERS = frozenset({"pure", "read", "write", "pay", "admin", "net", "gate", "none"})
 _MAX_UNPACK_DEPTH = 32
+_FALLBACK_EPOCH_TIMESTAMP = "1970-01-01T00:00:00Z"
 
 
 def is_otlp_payload(doc: Any) -> bool:
@@ -166,10 +167,12 @@ def _to_input_dict(value: Any) -> dict[str, Any]:
     return {"input": parsed}
 
 
-def _to_output_value(value: Any) -> Any:
+def _to_output_value(value: Any, _depth: int = 0) -> Any:
+    if _depth > _MAX_UNPACK_DEPTH:
+        raise ValueError(f"OTLP output nesting exceeds maximum depth ({_MAX_UNPACK_DEPTH})")
     parsed = _parse_maybe_json(value)
     if isinstance(parsed, list):
-        return [_to_output_value(item) for item in parsed]
+        return [_to_output_value(item, _depth + 1) for item in parsed]
     if parsed is None or isinstance(parsed, (dict, str, int, float, bool)):
         return parsed
     return str(parsed)
@@ -186,7 +189,12 @@ def _extract_event_io(raw_events: Any) -> tuple[Any, Any]:
             continue
         ev_name = str(event.get("name") or "").strip().lower()
         ev_attrs = _unpack_attributes(event.get("attributes"))
-        if ev_name in {"gen_ai.user.message", "gen_ai.system.message", "gen_ai.tool.message"}:
+        if ev_name in {
+            "gen_ai.user.message",
+            "gen_ai.system.message",
+            "gen_ai.developer.message",
+            "gen_ai.tool.message",
+        }:
             content = ev_attrs.get("content") or ev_attrs.get("gen_ai.prompt") or ev_attrs
             if content:
                 inputs.append({"role": ev_name.split(".")[1], "content": content})
@@ -222,26 +230,38 @@ def _topo_sort_spans(spans: list[dict[str, Any]]) -> list[dict[str, Any]]:
     by_id = {str(s["span_id"]): s for s in spans if s.get("span_id")}
     depth_cache: dict[str, int] = {}
 
-    def _depth(sid: str, visiting: set[str]) -> int:
+    def _depth(sid: str) -> int:
         if sid in depth_cache:
             return depth_cache[sid]
-        if sid in visiting:
-            return 0
-        span = by_id.get(sid)
-        parent = str(span.get("parent_span_id") or "") if span else ""
-        if not parent or parent not in by_id:
-            depth_cache[sid] = 0
-            return 0
-        visiting.add(sid)
-        d = 1 + _depth(parent, visiting)
-        depth_cache[sid] = d
-        return d
+        path: list[str] = []
+        visiting: set[str] = set()
+        current = sid
+        base_depth = 0
+        while True:
+            if current in depth_cache:
+                base_depth = depth_cache[current]
+                break
+            if current in visiting:
+                base_depth = 0
+                break
+            span = by_id.get(current)
+            parent = str(span.get("parent_span_id") or "") if span else ""
+            if not parent or parent not in by_id:
+                depth_cache[current] = 0
+                base_depth = 0
+                break
+            visiting.add(current)
+            path.append(current)
+            current = parent
+        for offset, node_id in enumerate(reversed(path), start=1):
+            depth_cache[node_id] = base_depth + offset
+        return depth_cache[sid]
 
     return sorted(
         spans,
         key=lambda s: (
             int(s.get("start_time_ns") or 0),
-            _depth(str(s.get("span_id") or ""), set()),
+            _depth(str(s.get("span_id") or "")),
         ),
     )
 
@@ -291,11 +311,15 @@ def convert_otlp_to_traces(
                     )
                 elif span_type == "model.inference":
                     name = str(
-                        attrs.get("gen_ai.request.model") or attrs.get("llm.model_name") or raw_name
+                        attrs.get("gen_ai.request.model")
+                        or attrs.get("gen_ai.response.model")
+                        or attrs.get("llm.model_name")
+                        or raw_name
                     )
                 elif span_type == "agent.run":
                     name = str(
                         attrs.get("gen_ai.agent.name")
+                        or attrs.get("gen_ai.agent.id")
                         or attrs.get("traceloop.entity.name")
                         or raw_name
                     )
@@ -329,6 +353,7 @@ def convert_otlp_to_traces(
                 error_msg = (
                     attrs.get("secagent.error_message")
                     or (status_obj.get("message") if isinstance(status_obj, Mapping) else None)
+                    or attrs.get("error.type")
                     or None
                 )
 
@@ -406,7 +431,7 @@ def convert_otlp_to_traces(
                     {
                         "scenario_id": f"OTLP-{trace_id[:8]}",
                         "execution_id": trace_id,
-                        "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                        "timestamp": _FALLBACK_EPOCH_TIMESTAMP,
                         "caller_role": "unknown",
                         "task_context": "default",
                         "metadata": {"framework": f"otlp:{service_name}"},
