@@ -174,11 +174,14 @@ def _install_sandbox_hooks(
         if not callable(raw_socketpair) and callable(getattr(socket, "socketpair", None)):
 
             def _guarded_socketpair(
-                family: int = af_inet, type: int = sock_stream, proto: int = 0
+                family: int | socket.AddressFamily | None = None,
+                type: socket.SocketKind | int = sock_stream,
+                proto: int = 0,
             ) -> tuple[socket.socket, socket.socket]:
-                if family == af_inet:
+                fam = af_inet if family is None else family
+                if fam == af_inet:
                     host = localhost
-                elif family == af_inet6:
+                elif fam == af_inet6:
                     host = localhost_v6
                 else:
                     raise ValueError(
@@ -189,7 +192,7 @@ def _install_sandbox_hooks(
                 if proto != 0:
                     raise ValueError("Only protocol zero is supported")
 
-                lsock = orig_socket(family, type, proto)
+                lsock = orig_socket(fam, type, proto)
                 try:
                     prev_bind = getattr(state, "allowed_bind_sock", None)
                     state.allowed_bind_sock = lsock
@@ -200,7 +203,7 @@ def _install_sandbox_hooks(
                         state.allowed_bind_sock = prev_bind
                     addr, port = lsock.getsockname()[:2]
                     target = (addr, port)
-                    csock = orig_socket(family, type, proto)
+                    csock = orig_socket(fam, type, proto)
                     try:
                         csock.setblocking(False)
                         prev = getattr(state, "allowed_connect", None)
