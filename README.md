@@ -32,7 +32,7 @@ When developers edit system prompts, tool schemas, or foundation models, autonom
 - Following indirect prompt injections or poisoned tool/MCP descriptions (`ASI01`, `ASI04`)
 - Over-fetching PII/credentials, exfiltrating to untrusted hosts, or looping indefinitely (`ASI06`, `ASI08`, `ASI10`)
 
-**SecAgent** deterministically evaluates **8 OWASP Agentic AI categories** in **< 10 ms** — zero external LLM judge calls, zero API flakiness, `569` automated tests, and reproducible exit codes for pull request gates.
+**SecAgent** deterministically evaluates **8 OWASP Agentic AI categories** in **< 10 ms** — zero external LLM judge calls, zero API flakiness, `592` automated tests, and reproducible exit codes for pull request gates.
 
 | Lane | How It Runs | Core Dependencies |
 | :--- | :--- | :--- |
@@ -470,7 +470,7 @@ secagent/
 │   ├── reporting/                     # GitHub PR sticky Markdown formatter
 │   ├── sdk/                           # @permission decorator & SecAgentGuardrail middleware
 │   └── telemetry/                     # OTel gen_ai.* callbacks, OTLP adapter, HITL & redactor
-└── tests/                             # 569 unit, contract, engine, CLI, Action, OTLP & UI tests
+└── tests/                             # 592 unit, contract, engine, CLI, Action, OTLP & UI tests
 ```
 
 </details>
